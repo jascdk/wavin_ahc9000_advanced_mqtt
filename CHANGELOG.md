@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.7.0]
+
+- Each room is now its own device in Home Assistant with thermostat, battery, valve and lock, connected through the gateway device. Entity IDs, unique IDs and history are kept, but display names get shorter ("Living Room" instead of "Wavin AHC 9000 Gateway Living Room"). Room devices start without an area. Older Home Assistant versions may need a reload of the MQTT integration before the entities move.
+
 ## [2.6.1]
 
 - "Off" is held by the setpoint alone, as in 2.5.1. Tests on a real AHC 9000 showed that the controller's own standby mode is dropped within seconds with the whole-register write as well, and repeating it only makes the thermostat switch back and forth. The attributes `native_standby` and `standby_retries` are gone.

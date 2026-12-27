@@ -988,6 +988,17 @@ static void add_room_availability(JsonDocument& doc, const String& lwt_topic, co
     room["pl_not_avail"] = "offline";
 }
 
+// Each room is its own device in Home Assistant, connected through the gateway.
+// Unique IDs and default entity IDs do not depend on this, so existing entities are kept.
+static void add_room_device(JsonDocument& doc, int channelIndex, const String& device_id, const String& main_device_id) {
+    JsonObject device = doc.createNestedObject("dev");
+    device["ids"] = device_id;
+    device["name"] = String(configManager.room_names[channelIndex]);
+    device["mdl"] = "AHC 9000 room " + String(channelIndex + 1);
+    device["mf"] = "Wavin";
+    device["via_device"] = main_device_id;
+}
+
 void publish_discovery() {
   String mac = WiFi.macAddress();
   String cleanMac = mac;
@@ -1001,21 +1012,16 @@ void publish_discovery() {
 
     String channel = String(i + 1);
     String device_id = "wavin_" + cleanMac + "_ch" + channel;
-    String main_device_id = "wavin_" + cleanMac; // Single Device ID for grouping
+    String main_device_id = "wavin_" + cleanMac; // The gateway, which the rooms belong to
     String base_topic = "wavin/" + mac + "/" + channel;
     
     // Device Info
     DynamicJsonDocument doc(8192);
-    JsonObject device;
 
     // 1. Climate
-    device = doc.createNestedObject("dev");
-    device["ids"] = main_device_id;
-    device["name"] = "Wavin AHC 9000 Gateway";
-    device["mdl"] = "AHC 9000";
-    device["mf"] = "Wavin";
+    add_room_device(doc, i, device_id, main_device_id);
 
-    doc["name"] = String(configManager.room_names[i]); // Name entity as the Room Name
+    doc["name"] = nullptr; // The thermostat is the main entity and is named after the room device
     doc["default_entity_id"] = "climate." + createObjectId(String(configManager.room_names[i]));
     doc["uniq_id"] = device_id + "_climate";
     add_room_availability(doc, lwt_topic, base_topic);
@@ -1062,13 +1068,9 @@ void publish_discovery() {
 
     // 2. Battery
     doc.clear();
-    device = doc.createNestedObject("dev");
-    device["ids"] = main_device_id;
-    device["name"] = "Wavin AHC 9000 Gateway";
-    device["mdl"] = "AHC 9000";
-    device["mf"] = "Wavin";
+    add_room_device(doc, i, device_id, main_device_id);
 
-    doc["name"] = String(configManager.room_names[i]) + " Battery";
+    doc["name"] = "Battery";
     doc["default_entity_id"] = "sensor." + createObjectId(String(configManager.room_names[i]) + " Battery");
     doc["uniq_id"] = device_id + "_battery";
     add_room_availability(doc, lwt_topic, base_topic);
@@ -1082,13 +1084,9 @@ void publish_discovery() {
 
     // 3. Valve
     doc.clear();
-    device = doc.createNestedObject("dev");
-    device["ids"] = main_device_id;
-    device["name"] = "Wavin AHC 9000 Gateway";
-    device["mdl"] = "AHC 9000";
-    device["mf"] = "Wavin";
+    add_room_device(doc, i, device_id, main_device_id);
 
-    doc["name"] = String(configManager.room_names[i]) + " Valve";
+    doc["name"] = "Valve";
     doc["default_entity_id"] = "binary_sensor." + createObjectId(String(configManager.room_names[i]) + " Valve");
     doc["uniq_id"] = device_id + "_valve";
     add_room_availability(doc, lwt_topic, base_topic);
@@ -1100,13 +1098,9 @@ void publish_discovery() {
 
     // 4. Lock Switch
     doc.clear();
-    device = doc.createNestedObject("dev");
-    device["ids"] = main_device_id;
-    device["name"] = "Wavin AHC 9000 Gateway";
-    device["mdl"] = "AHC 9000";
-    device["mf"] = "Wavin";
+    add_room_device(doc, i, device_id, main_device_id);
 
-    doc["name"] = String(configManager.room_names[i]) + " Lock";
+    doc["name"] = "Lock";
     doc["default_entity_id"] = "switch." + createObjectId(String(configManager.room_names[i]) + " Lock");
     doc["uniq_id"] = device_id + "_lock";
     add_room_availability(doc, lwt_topic, base_topic);
@@ -1121,13 +1115,9 @@ void publish_discovery() {
     // 5. Floor Temp Sensor (Optional)
     if (configManager.enable_floor_sensors) {
         doc.clear();
-        device = doc.createNestedObject("dev");
-        device["ids"] = main_device_id;
-        device["name"] = "Wavin AHC 9000 Gateway";
-        device["mdl"] = "AHC 9000";
-        device["mf"] = "Wavin";
+        add_room_device(doc, i, device_id, main_device_id);
 
-        doc["name"] = String(configManager.room_names[i]) + " Floor Temp";
+        doc["name"] = "Floor Temp";
         doc["default_entity_id"] = "sensor." + createObjectId(String(configManager.room_names[i]) + " Floor Temp");
         doc["uniq_id"] = device_id + "_floor_temp";
         add_room_availability(doc, lwt_topic, base_topic);
@@ -1143,10 +1133,9 @@ void publish_discovery() {
     String extTopic = String(configManager.mqtt_discovery_prefix) + "/number/" + device_id + "_external_temp/config";
     if ((configManager.ext_mask >> i) & 1) {
         doc.clear();
-        device = doc.createNestedObject("dev");
-        device["ids"] = main_device_id;
+        add_room_device(doc, i, device_id, main_device_id);
 
-        doc["name"] = String(configManager.room_names[i]) + " External Temp";
+        doc["name"] = "External Temp";
         doc["default_entity_id"] = "number." + createObjectId(String(configManager.room_names[i]) + " External Temp");
         doc["uniq_id"] = device_id + "_external_temp";
         add_room_availability(doc, lwt_topic, base_topic);
