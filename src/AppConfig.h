@@ -2,7 +2,7 @@
 #define APPCONFIG_H
 
 #include <Arduino.h>
-#define FIRMWARE_VERSION "2.7.0"
+#define FIRMWARE_VERSION "2.7.1"
 
 // Board Specific Configuration
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(ESP32C3)
@@ -31,6 +31,11 @@
 
 // A room is shown as unavailable when it has not been read for this long
 #define ROOM_TIMEOUT 60000UL
+
+// State messages are sent when they change, and all of them at this interval
+#define STATE_REFRESH_INTERVAL 600000UL
+// After connecting, or when Home Assistant starts, everything is sent on every scan for a while
+#define STATE_SETTLE_TIME 90000UL
 
 // External room sensors
 #define EXT_SENSOR_TIMEOUT 1800000UL   // Back to the wall thermostat after 30 minutes without a value

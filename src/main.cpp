@@ -71,6 +71,7 @@ void reconnect_mqtt();
 void publish_discovery();
 void publish_status();
 void publish_telemetry();
+static unsigned long settle_start = 0; // All states are sent on every scan for STATE_SETTLE_TIME after this
 void check_maintenance();
 void start_maintenance();
 void stop_maintenance();
@@ -489,6 +490,7 @@ void reconnect_mqtt() {
     
     // Subscribe to all commands
     String baseTopic = "wavin/" + WiFi.macAddress() + "/+/";
+    mqtt.subscribe((String(configManager.mqtt_discovery_prefix) + "/status").c_str());
     mqtt.subscribe((baseTopic + "set_temp").c_str());
     mqtt.subscribe((baseTopic + "set_mode").c_str());
     mqtt.subscribe((baseTopic + "set_preset").c_str());
@@ -534,6 +536,12 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
   String message = String(messageBuf);
   String strTopic = String(topic);
   
+  // Home Assistant has (re)started and needs all values again
+  if (strTopic == String(configManager.mqtt_discovery_prefix) + "/status") {
+      if (message == "online") settle_start = millis();
+      return;
+  }
+
   // Parse: wavin/<MAC>/<CHANNEL>/<COMMAND>
   int firstSlash = strTopic.indexOf('/');
   int secondSlash = strTopic.indexOf('/', firstSlash + 1);
@@ -716,7 +724,56 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
   publish_status();
 }
 
+// --- State messages are only sent when they have changed ---
+struct SentState { uint32_t topic; uint32_t payload; };
+static SentState sent_states[220];
+static int sent_state_count = 0;
+static bool publish_everything = true;
+static unsigned long last_full_publish = 0;
+
+static uint32_t text_hash(const char* text) { // FNV-1a
+  uint32_t h = 2166136261u;
+  while (*text) h = (h ^ (uint8_t)*text++) * 16777619u;
+  return h;
+}
+
+static bool state_changed(const char* topic, const char* payload) {
+  if (publish_everything) return true;
+  uint32_t t = text_hash(topic);
+  for (int i = 0; i < sent_state_count; i++) {
+    if (sent_states[i].topic == t) return sent_states[i].payload != text_hash(payload);
+  }
+  return true;
+}
+
+static void remember_state(const char* topic, uint32_t payload) {
+  uint32_t t = text_hash(topic);
+  for (int i = 0; i < sent_state_count; i++) {
+    if (sent_states[i].topic == t) { sent_states[i].payload = payload; return; }
+  }
+  if (sent_state_count < (int)(sizeof(sent_states) / sizeof(sent_states[0]))) {
+    sent_states[sent_state_count++] = {t, payload};
+  }
+}
+
+static void publish_state(const char* topic, const char* payload, bool retained = false) {
+  if (!state_changed(topic, payload)) return;
+  if (mqtt.publish(topic, payload, retained)) remember_state(topic, text_hash(payload));
+}
+
+// Keeps the shown value until the real one has moved clearly, or gone to or from zero
+static int steady(int& shown, int value, int step) {
+  if (abs(value - shown) >= step || (value == 0) != (shown == 0)) shown = value;
+  return shown;
+}
+
 void publish_status() {
+  if (!mqtt.connected()) return;
+  // Send everything now and then, and while Home Assistant is setting up its entities
+  bool settling = millis() - settle_start < STATE_SETTLE_TIME;
+  publish_everything = settling || millis() - last_full_publish >= STATE_REFRESH_INTERVAL;
+  if (publish_everything) last_full_publish = millis();
+
   String mac = WiFi.macAddress();
   WavinDeviceInfo info = wavin.getDeviceInfo();
 
@@ -727,21 +784,25 @@ void publish_status() {
 
     String base = "wavin/" + mac + "/" + String(i + 1);
     
-    mqtt.publish((base + "/availability").c_str(), wavin.isAvailable(i) ? "online" : "offline", true);
+    publish_state((base + "/availability").c_str(), wavin.isAvailable(i) ? "online" : "offline", true);
+    // Signal strength and current always jitter a little; that is not worth a message
+    static int shownRssi[WAVIN_CHANNELS], shownCurrent[WAVIN_CHANNELS];
+    int rssi = steady(shownRssi[i], (int)data.rssi, 5);
+    int currentDraw = steady(shownCurrent[i], (int)g_wavinChannelCurrent[i], 3);
     float roomTemp = data.externalActive ? data.externalTemp : data.currentTemp;
-    mqtt.publish((base + "/current_temp").c_str(), String(roomTemp, 1).c_str());
+    publish_state((base + "/current_temp").c_str(), String(roomTemp, 1).c_str());
     if ((configManager.ext_mask >> i) & 1) {
-        mqtt.publish((base + "/external_temp").c_str(), data.externalActive ? String(data.externalTemp, 1).c_str() : "None");
+        publish_state((base + "/external_temp").c_str(), data.externalActive ? String(data.externalTemp, 1).c_str() : "None");
     }
-    mqtt.publish((base + "/target_temp").c_str(), String(data.targetTemp, 1).c_str());
-    mqtt.publish((base + "/battery").c_str(), String(data.batteryLevel).c_str());
-    mqtt.publish((base + "/rssi").c_str(), String(data.rssi, 0).c_str());
-    mqtt.publish((base + "/current_draw").c_str(), String(g_wavinChannelCurrent[i], 0).c_str());
-    mqtt.publish((base + "/valve").c_str(), data.outputActive ? "ON" : "OFF");
-    mqtt.publish((base + "/lock").c_str(), data.locked ? "ON" : "OFF");
+    publish_state((base + "/target_temp").c_str(), String(data.targetTemp, 1).c_str());
+    publish_state((base + "/battery").c_str(), String(data.batteryLevel).c_str());
+    publish_state((base + "/rssi").c_str(), String(rssi).c_str());
+    publish_state((base + "/current_draw").c_str(), String(currentDraw).c_str());
+    publish_state((base + "/valve").c_str(), data.outputActive ? "ON" : "OFF");
+    publish_state((base + "/lock").c_str(), data.locked ? "ON" : "OFF");
     
     if (configManager.enable_floor_sensors && data.hasFloorTemp) {
-        mqtt.publish((base + "/floor_temp").c_str(), String(data.floorTemp, 1).c_str());
+        publish_state((base + "/floor_temp").c_str(), String(data.floorTemp, 1).c_str());
     }
 
     DynamicJsonDocument doc(2048);
@@ -770,11 +831,11 @@ void publish_status() {
     doc["hysteresis"] = round(data.hysteresis * 10.0) / 10.0;
     doc["lost"] = data.isLost;
     doc["battery_level"] = data.batteryLevel;
-    doc["rssi"] = data.rssi;
+    doc["rssi"] = rssi;
     doc["valve_active"] = data.outputActive;
     doc["alarm_low_triggered"] = data.alarmLowTriggered;
     doc["alarm_high_triggered"] = data.alarmHighTriggered;
-    doc["current_temp"] = roomTemp;
+    doc["current_temp"] = round(roomTemp * 10.0) / 10.0;
     if ((configManager.ext_mask >> i) & 1) {
         doc["thermostat_temp"] = data.currentTemp;
         doc["external_sensor_active"] = data.externalActive;
@@ -785,7 +846,7 @@ void publish_status() {
     doc["comfort_temp"] = configManager.master_comfort_temp;
     doc["eco_temp"] = configManager.master_eco_temp;
     doc["away_temp"] = configManager.master_away_temp;
-    doc["valve_current_ma"] = (int)g_wavinChannelCurrent[i];
+    doc["valve_current_ma"] = currentDraw;
 
     if (configManager.enable_floor_sensors) {
         doc["floor_temp"] = data.floorTemp;
@@ -801,7 +862,7 @@ void publish_status() {
     
     String jsonOutput;
     serializeJson(doc, jsonOutput);
-    mqtt.publish((base + "/attributes").c_str(), jsonOutput.c_str());
+    publish_state((base + "/attributes").c_str(), jsonOutput.c_str());
   }
 
   // Publish Master Status
@@ -869,12 +930,14 @@ void publish_status() {
 
       // Calculate Heat Demand % (Active Valves / Total Assigned Valves)
       float heatDemand = (assignedChannels > 0) ? ((float)activeValves / assignedChannels) * 100.0 : 0.0;
-      mqtt.publish((base + "/heat_demand").c_str(), String(heatDemand, 0).c_str());
+      publish_state((base + "/heat_demand").c_str(), String(heatDemand, 0).c_str());
 
-      mqtt.publish((base + "/current_temp").c_str(), String(avgCurrent, 1).c_str());
-      mqtt.publish((base + "/target_temp").c_str(), String(avgTarget, 1).c_str());
-      mqtt.publish((base + "/total_current").c_str(), String(g_wavinTotalCurrent, 0).c_str());
-      mqtt.publish((base + "/lock").c_str(), anyLock ? "ON" : "OFF");
+      publish_state((base + "/current_temp").c_str(), String(avgCurrent, 1).c_str());
+      publish_state((base + "/target_temp").c_str(), String(avgTarget, 1).c_str());
+      static int shownTotalCurrent;
+      int totalCurrent = steady(shownTotalCurrent, (int)g_wavinTotalCurrent, 5);
+      publish_state((base + "/total_current").c_str(), String(totalCurrent).c_str());
+      publish_state((base + "/lock").c_str(), anyLock ? "ON" : "OFF");
       
       DynamicJsonDocument doc(2048);
       doc["firmware_version"] = FIRMWARE_VERSION;
@@ -898,7 +961,7 @@ void publish_status() {
       doc["alarm_high"] = round((sumAlarmHigh / count) * 2.0) / 2.0;
       doc["standby"] = round((sumStandby / count) * 2.0) / 2.0;
       doc["hysteresis"] = round((sumHysteresis / count) * 10.0) / 10.0;
-      doc["current_temp"] = avgCurrent;
+      doc["current_temp"] = round(avgCurrent * 10.0) / 10.0;
       doc["target_temp"] = avgTarget;
       doc["master_eco_temp"] = configManager.master_eco_temp;
       doc["master_comfort_temp"] = configManager.master_comfort_temp;
@@ -908,7 +971,7 @@ void publish_status() {
       doc["daily_max_avg"] = round(dailyMaxAvgTemp * 10.0) / 10.0;
       doc["valve_active"] = anyValve;
       doc["heat_demand"] = round(heatDemand);
-      doc["total_current_ma"] = (int)g_wavinTotalCurrent;
+      doc["total_current_ma"] = totalCurrent;
       
       if (configManager.enable_maintenance) {
           doc["maint_day"] = days_of_week[configManager.maint_day];
@@ -925,10 +988,6 @@ void publish_status() {
           doc["vacation_active"] = overrides.active(OVR_VACATION);
       }
       
-      char time_buf[32];
-      strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
-      doc["esp_time"] = time_buf;
-
       doc["esp_chip_temp"] = round(chip_temperature * 10.0) / 10.0;
       doc["esp_chip_temp_max"] = round(chip_temp_max * 10.0) / 10.0;
 
@@ -942,13 +1001,23 @@ void publish_status() {
 
       String jsonOutput;
       serializeJson(doc, jsonOutput);
-      mqtt.publish((base + "/attributes").c_str(), jsonOutput.c_str());
+      String attributesTopic = base + "/attributes";
+      if (state_changed(attributesTopic.c_str(), jsonOutput.c_str())) {
+          // The time is added afterwards, as it would otherwise make every message a new one
+          uint32_t compared = text_hash(jsonOutput.c_str());
+          char time_buf[32];
+          strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+          doc["esp_time"] = time_buf;
+          jsonOutput = "";
+          serializeJson(doc, jsonOutput);
+          if (mqtt.publish(attributesTopic.c_str(), jsonOutput.c_str())) remember_state(attributesTopic.c_str(), compared);
+      }
   }
 
   // Publish Last Maintenance Sensor State
   if (configManager.enable_maintenance) {
       String maint_base = "wavin/" + mac + "/master/maintenance";
-      mqtt.publish((maint_base + "/last_run").c_str(), configManager.last_maint_str.c_str(), true);
+      publish_state((maint_base + "/last_run").c_str(), configManager.last_maint_str.c_str(), true);
   }
 
   TelnetStream.println("Status published");
@@ -1000,6 +1069,8 @@ static void add_room_device(JsonDocument& doc, int channelIndex, const String& d
 }
 
 void publish_discovery() {
+  // Entities that Home Assistant is about to create have not seen any earlier message
+  settle_start = millis();
   String mac = WiFi.macAddress();
   String cleanMac = mac;
   cleanMac.replace(":", "");
