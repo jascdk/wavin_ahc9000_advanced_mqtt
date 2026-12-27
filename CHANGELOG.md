@@ -7,6 +7,7 @@
 ## [2.7.0]
 
 - Each room is now its own device in Home Assistant with thermostat, battery, valve and lock, connected through the gateway device. Entity IDs, unique IDs and history are kept, but display names get shorter ("Living Room" instead of "Wavin AHC 9000 Gateway Living Room"). Room devices start without an area. Older Home Assistant versions may need a reload of the MQTT integration before the entities move.
+- **When upgrading from 2.6.x or earlier:** if you had placed a room's thermostat in an area, move that area to the new room device and remove it from the thermostat itself. See "Upgrading to 2.7" in the README.
 
 ## [2.6.1]
 

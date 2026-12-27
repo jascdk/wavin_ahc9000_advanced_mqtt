@@ -93,6 +93,15 @@ Inside, you will find:
 *   **Sensors**: Battery levels, Valve status (Open/Closed), and Total System Current.
 *   **Master Control**: A dedicated "Master Climate" entity and configuration controls for global settings.
 
+#### Upgrading to 2.7 from an earlier version
+From 2.7.0 each room is its own device, and the thermostat takes its name from that device. Entity IDs and history are kept. If you had placed the thermostats in areas yourself, do this once for each room:
+
+1.  Open the room device under **Settings > Devices & Services > MQTT** and set its **area**.
+2.  Open the settings of the room's **thermostat entity** and remove its own area, so it follows the device.
+3.  If you use Google Assistant, say "Hey Google, sync my devices" to update the names.
+
+Without step 2, recent Home Assistant versions (seen in 2026.12) show the repair "Entity ... has an area but no name of its own". The thermostat then has an empty name in voice assistants, which may make the Google Assistant sync fail.
+
 ## Web Interface
 
 You can access the gateway's dashboard by visiting its IP address in a browser.
