@@ -86,7 +86,7 @@ When powered on for the first time, the ESP32 will create a WiFi Hotspot named *
 > **Note on Masks:** You can enter ranges (`2-16`) or comma-separated lists (`1, 5, 7`) to define exactly which rooms are affected by specific features.
 
 ### 2. Home Assistant
-Go to **Settings > Devices & Services > MQTT**. You will see a new device: **Wavin AHC 9000 Gateway**.
+Go to **Settings > Devices & Services > MQTT**. You will see a new device: **Wavin AHC 9000 Gateway**. Each room appears as its own device, connected through the gateway, so you can place the whole room in an area at once.
 
 Inside, you will find:
 *   **Climate Entities**: One for each active room.
