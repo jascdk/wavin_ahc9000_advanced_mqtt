@@ -10,6 +10,8 @@ struct WavinChannel {
     bool isLost = false;
     bool outputActive = false;
     bool hasThermostat = false;
+    bool dataValid = false;       // Settings have been read at least once
+    bool actuatorCycling = false; // ACT ENAB: the controller's own periodic valve exercise
     float targetTemp = 0.0;
     float manualTemp = 0.0;
     float comfortTemp = 0.0;
@@ -29,10 +31,15 @@ struct WavinChannel {
     // ESP32-side preset ("none", "eco", "comfort", "away"); never written to the controller
     String preset = "none";
     float presetRestoreTemp = 0.0;
-    bool intLock = false;
+    // ESP32-side "off": the setpoint is held at offTemp because the system drops the
+    // controller's own standby mode again within one scan. 0 = not off.
+    float offTemp = 0.0;
+    float offRestoreTemp = 0.0;
+    bool locked = false;
     float hysteresis = 0.0;
     float currentTemp = 0.0;
     float floorTemp = 0.0;
+    bool hasFloorTemp = false;
     int batteryLevel = 0;
     float rssi = 0.0;
 };
@@ -42,6 +49,10 @@ struct WavinDeviceInfo {
     String hwVersion = "";
     String swVersion = "";
     String deviceName = "";
+    // Built-in valve exercise (read only, raw register values)
+    bool actuatorInfoValid = false;
+    uint16_t actuatorInterval = 0;
+    uint16_t actuatorDuration = 0;
 };
 
 class WavinController {
@@ -66,11 +77,13 @@ public:
     bool setStandbyTemp(int channelIndex, float temp);
     bool setHysteresis(int channelIndex, float temp);
     bool setMode(int channelIndex, String mode);
-    // Presets are applied purely as setpoints on register 0x00; no preset mode bits are written.
+    // Setpoint to use the next time an "off" room is turned on
+    bool setOffRestoreTemp(int channelIndex, float temp);
+    // Presets and "off" are applied purely as setpoints on register 0x00.
     bool applyPreset(int channelIndex, String preset);
     void setPresetTemp(String preset, float temp);
     float getPresetTemp(String preset);
-    bool setIntLock(int channelIndex, bool locked);
+    bool setLock(int channelIndex, bool locked);
     bool syncClock(uint16_t year, uint16_t month, uint16_t day, uint16_t weekday, uint16_t hour, uint16_t minute, uint16_t second);
 
 private:
@@ -87,6 +100,8 @@ private:
     bool restoreManualSetpoint(int channelIndex);
     void loadPresets();
     void savePreset(int channelIndex);
+    void saveOff(int channelIndex);
+    bool turnOff(int channelIndex);
 
     void updateChannels();
     void updateDeviceInfo();

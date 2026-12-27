@@ -132,6 +132,17 @@ String getSystemInfoHTML() {
         html += "<tr><th>Device Name</th><td>" + info.deviceName + "</td></tr>";
         html += "<tr><th>HW Version</th><td>" + info.hwVersion + "</td></tr>";
         html += "<tr><th>SW Version</th><td>" + info.swVersion + "</td></tr>";
+        if (info.actuatorInfoValid) {
+            String cycling = "";
+            for (int i = 0; i < WAVIN_CHANNELS; i++) {
+                if (!wavin.getChannelData(i).actuatorCycling) continue;
+                if (cycling.length() > 0) cycling += ", ";
+                cycling += String(i + 1);
+            }
+            html += "<tr><th>Built-in Valve Exercise: Interval (raw)</th><td>" + String(info.actuatorInterval) + "</td></tr>";
+            html += "<tr><th>Built-in Valve Exercise: Duration (raw)</th><td>" + String(info.actuatorDuration) + "</td></tr>";
+            html += "<tr><th>Built-in Valve Exercise: Enabled Channels</th><td>" + (cycling.length() > 0 ? cycling : String("None")) + "</td></tr>";
+        }
         html += "</table>";
     }
 

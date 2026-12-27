@@ -158,6 +158,15 @@ void ConfigManager::save() {
     updateMasks();
 }
 
+void ConfigManager::saveRuntimeSettings() {
+    preferences.putInt("maint_day", maint_day);
+    preferences.putInt("maint_hour", maint_hour);
+    preferences.putInt("maint_minute", maint_minute);
+    preferences.putInt("maint_dur", maint_duration);
+    preferences.putFloat("boost_temp", boost_temp);
+    preferences.putString("last_maint", last_maint_str);
+}
+
 void ConfigManager::reset() {
     preferences.clear();
 }

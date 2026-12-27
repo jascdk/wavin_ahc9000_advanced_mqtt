@@ -18,6 +18,7 @@
 #include "AppConfig.h"
 #include "WebInterface.h"
 #include "ConfigManager.h"
+#include "OverrideManager.h"
 
 
 // Uncomment the line below to run a hardware loopback test on boot
@@ -34,6 +35,7 @@ Ticker ledTicker;
 #endif
 Preferences preferences;
 ConfigManager configManager;
+OverrideManager overrides(wavin);
 
 extern float g_wavinChannelCurrent[];
 extern float g_wavinTotalCurrent;
@@ -52,30 +54,13 @@ float chip_temp_max = 0.0;
 unsigned long last_chip_temp_check = 0;
 
 // Maintenance State
-bool maint_active = false;
 unsigned long maint_start_millis = 0;
-float maint_restore_temps[WAVIN_CHANNELS];
-String maint_restore_modes[WAVIN_CHANNELS];
 int last_maint_day_triggered = -1;
 const char* days_of_week[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Every Day", "Disabled"};
 
 // Boost State
-bool boost_active = false;
 unsigned long boost_start_millis = 0;
-float boost_restore_temps[WAVIN_CHANNELS];
-String boost_restore_modes[WAVIN_CHANNELS];
 
-// Vacation State
-bool vacation_active = false;
-float vacation_restore_temps[WAVIN_CHANNELS];
-String vacation_restore_modes[WAVIN_CHANNELS];
-String boost_restore_presets[WAVIN_CHANNELS];
-String maint_restore_presets[WAVIN_CHANNELS];
-
-// Setpoint to restore later: the pre-preset manual setpoint if a preset is active
-static float restorable_temp(const WavinChannel& d) {
-    return (d.preset != "none" && d.presetRestoreTemp > 0.0f) ? d.presetRestoreTemp : d.targetTemp;
-}
 unsigned long last_telemetry_time = 0;
 
 // --- Function Prototypes ---
@@ -177,6 +162,8 @@ void setup() {
 
   // Wavin Controller Init (Initialize Serial AFTER any loopback tests)
   wavin.begin(RS485_RX_PIN, RS485_TX_PIN);
+  overrides.begin(); // Resumes vacation / rolls back interrupted maintenance or boost
+  overrides.setTemp(OVR_VACATION, configManager.master_away_temp);
   wavin.setPresetTemp("eco", configManager.master_eco_temp);
   wavin.setPresetTemp("comfort", configManager.master_comfort_temp);
   wavin.setPresetTemp("away", configManager.master_away_temp);
@@ -216,6 +203,7 @@ void loop() {
 
   // Handle Wavin Communication & Publish on Update
   if (wavin.loop()) { // This runs every 10 seconds
+      overrides.service();
       publish_status();
   }
 
@@ -514,6 +502,7 @@ void reconnect_mqtt() {
     mqtt.subscribe((baseTopic + "set_standby").c_str());
     mqtt.subscribe((baseTopic + "set_hysteresis").c_str());
     mqtt.subscribe((baseTopic + "set_defaults").c_str());
+    mqtt.subscribe((baseTopic + "clear_presets").c_str());
     
     if (configManager.enable_maintenance) {
         mqtt.subscribe((baseTopic + "set_maint_day").c_str());
@@ -554,6 +543,18 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
 
   // Handle Master Entity
   if (channelStr == "master") {
+      bool roomCommand = (command == "set_temp" || command == "set_mode" || command == "set_preset");
+
+      // Vacation is started and ended once for the whole house, not per master room
+      if (command == "set_preset" && message == "away") {
+          start_vacation();
+          roomCommand = false;
+      } else if (roomCommand && overrides.active(OVR_VACATION)) {
+          stop_vacation();
+          // "none" only ends vacation; rooms that were off before must stay off
+          if (command == "set_preset" && message == "none") roomCommand = false;
+      }
+
       for (int i = 0; i < WAVIN_CHANNELS; i++) {
           if (!((configManager.master_mask >> i) & 1)) continue;
           // Only control active thermostats
@@ -562,27 +563,16 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
 
           bool cmdSent = false;
 
-          if (command == "set_temp") {
-              if (data.mode == "off") wavin.setStandbyTemp(i, message.toFloat());
-              else wavin.setTargetTemp(i, message.toFloat());
-              cmdSent = true;
+          if (command == "clear_presets") {
+              if (message == "PRESS") { overrides.clearPreset(i); cmdSent = true; }
           }
-          else if (command == "set_mode") { wavin.setMode(i, message); cmdSent = true; }
-          else if (command == "set_preset") {
-              if (message == "eco") {
-                  if ((configManager.eco_mask >> i) & 1) { wavin.applyPreset(i, "eco"); cmdSent = true; }
-              } else if (message == "comfort") {
-                  if ((configManager.comfort_mask >> i) & 1) { wavin.applyPreset(i, "comfort"); cmdSent = true; }
-              } else if (message == "away") {
-                  // This is a global action, but we can trigger it from any master room
-                  start_vacation();
-                  cmdSent = false; // Don't delay in the loop for this
-              } else if (message == "none") {
-                  // If we are in vacation mode, stop it. Otherwise, set to heat.
-                  if (vacation_active) stop_vacation();
-                  else wavin.applyPreset(i, "none");
-                  cmdSent = true;
-              }
+          else if (roomCommand) {
+              if (command == "set_temp") overrides.userSetTemp(i, message.toFloat());
+              else if (command == "set_mode") overrides.userSetMode(i, message);
+              else if (message == "eco" && !((configManager.eco_mask >> i) & 1)) continue;
+              else if (message == "comfort" && !((configManager.comfort_mask >> i) & 1)) continue;
+              else overrides.userSetPreset(i, message);
+              cmdSent = true;
           }
           else if (configManager.enable_master_minmax && command == "set_min_temp") { wavin.setMinTemp(i, message.toFloat()); cmdSent = true; }
           else if (configManager.enable_master_minmax && command == "set_max_temp") { wavin.setMaxTemp(i, message.toFloat()); cmdSent = true; }
@@ -610,6 +600,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
           configManager.master_away_temp = message.toFloat();
           configManager.save();
           wavin.setPresetTemp("away", configManager.master_away_temp);
+          overrides.setTemp(OVR_VACATION, configManager.master_away_temp);
       }
 
       // Handle Lock separately due to custom mask
@@ -618,7 +609,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
               if (!((configManager.lock_mask >> i) & 1)) continue;
               WavinChannel data = wavin.getChannelData(i);
               if (data.hasThermostat) {
-                  wavin.setIntLock(i, (message == "ON"));
+                  wavin.setLock(i, (message == "ON"));
                   delay(50);
               }
           }
@@ -629,7 +620,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
           for (int i=0; i<9; i++) {
               if (message == days_of_week[i]) {
                   configManager.maint_day = i;
-                  preferences.putInt("maint_day", configManager.maint_day);
+                  configManager.saveRuntimeSettings();
                   publish_status(); // Update attributes/state
                   break;
               }
@@ -639,21 +630,21 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
           configManager.maint_hour = message.toInt();
           if (configManager.maint_hour < 0) configManager.maint_hour = 0;
           if (configManager.maint_hour > 23) configManager.maint_hour = 23;
-          preferences.putInt("maint_hour", configManager.maint_hour);
+          configManager.saveRuntimeSettings();
           publish_status();
       }
       else if (configManager.enable_maintenance && command == "set_maint_minute") {
           configManager.maint_minute = message.toInt();
           if (configManager.maint_minute < 0) configManager.maint_minute = 0;
           if (configManager.maint_minute > 59) configManager.maint_minute = 59;
-          preferences.putInt("maint_minute", configManager.maint_minute);
+          configManager.saveRuntimeSettings();
           publish_status();
       }
       else if (configManager.enable_maintenance && command == "set_maint_dur") {
           configManager.maint_duration = message.toInt();
           if (configManager.maint_duration < 1) configManager.maint_duration = 1;
           if (configManager.maint_duration > 60) configManager.maint_duration = 60;
-          preferences.putInt("maint_dur", configManager.maint_duration);
+          configManager.saveRuntimeSettings();
           publish_status();
       }
       else if (configManager.enable_maintenance && command == "run_maint") {
@@ -666,14 +657,8 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
           configManager.boost_temp = message.toFloat();
           if (configManager.boost_temp < 6.0) configManager.boost_temp = 6.0;
           if (configManager.boost_temp > 40.0) configManager.boost_temp = 40.0;
-          preferences.putFloat("boost_temp", configManager.boost_temp);
-          if (boost_active) {
-              for (int i = 0; i < WAVIN_CHANNELS; i++) {
-                   if (!((configManager.master_mask >> i) & 1)) continue;
-                   WavinChannel data = wavin.getChannelData(i);
-                   if (data.hasThermostat) wavin.setTargetTemp(i, configManager.boost_temp);
-              }
-          }
+          configManager.saveRuntimeSettings();
+          overrides.setTemp(OVR_BOOST, configManager.boost_temp);
           publish_status();
       }
       else if (command == "set_defaults") {
@@ -704,16 +689,13 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
   if (channel < 0 || channel >= WAVIN_CHANNELS) return;
 
   if (command == "set_temp") {
-      WavinChannel chData = wavin.getChannelData(channel);
-      if (chData.mode == "off") wavin.setStandbyTemp(channel, message.toFloat());
-      else wavin.setTargetTemp(channel, message.toFloat());
+      overrides.userSetTemp(channel, message.toFloat());
   }
-  else if (command == "set_mode") wavin.setMode(channel, message);
+  else if (command == "set_mode") overrides.userSetMode(channel, message);
   else if (command == "set_preset") {
-      if (message == "eco" || message == "comfort" || message == "away") wavin.applyPreset(channel, message);
-      else if (message == "none") wavin.applyPreset(channel, "none");
+      overrides.userSetPreset(channel, message);
   }
-  else if (command == "set_lock") wavin.setIntLock(channel, (message == "ON"));
+  else if (command == "set_lock") wavin.setLock(channel, (message == "ON"));
   else if (command == "set_min_temp") wavin.setMinTemp(channel, message.toFloat());
   else if (command == "set_max_temp") wavin.setMaxTemp(channel, message.toFloat());
   else if (command == "set_alarm_low") wavin.setAlarmLowTemp(channel, message.toFloat());
@@ -743,14 +725,18 @@ void publish_status() {
     mqtt.publish((base + "/rssi").c_str(), String(data.rssi, 0).c_str());
     mqtt.publish((base + "/current_draw").c_str(), String(g_wavinChannelCurrent[i], 0).c_str());
     mqtt.publish((base + "/valve").c_str(), data.outputActive ? "ON" : "OFF");
-    mqtt.publish((base + "/lock").c_str(), data.intLock ? "ON" : "OFF");
+    mqtt.publish((base + "/lock").c_str(), data.locked ? "ON" : "OFF");
     
+    if (configManager.enable_floor_sensors && data.hasFloorTemp) {
+        mqtt.publish((base + "/floor_temp").c_str(), String(data.floorTemp, 1).c_str());
+    }
+
     DynamicJsonDocument doc(2048);
     doc["firmware_version"] = FIRMWARE_VERSION;
     doc["room"] = configManager.room_names[i];
     
     // Map Wavin modes to HA Mode + Preset, with vacation taking precedence
-    if (vacation_active && ((configManager.vacation_mask >> i) & 1)) {
+    if (overrides.covers(OVR_VACATION, i)) {
         doc["mode"] = "heat"; // Vacation is a low-heat mode
         doc["preset_mode"] = "away";
     } else if (data.mode == "off") {
@@ -834,7 +820,7 @@ void publish_status() {
       if (data.preset == "comfort") countComfort++;
       if (data.mode != "off") anyHeat = true;
       if (data.outputActive) anyValve = true;
-      if (data.intLock) anyLock = true;
+      if (data.locked) anyLock = true;
       
       assignedChannels++;
       if (data.outputActive) activeValves++;
@@ -876,7 +862,7 @@ void publish_status() {
       doc["mode"] = anyHeat ? "heat" : "off";
       
       String masterPreset = "none";
-      if (vacation_active) {
+      if (overrides.active(OVR_VACATION)) {
           masterPreset = "away";
       } else if (count > 0 && countEco == count) {
           masterPreset = "eco";
@@ -910,14 +896,14 @@ void publish_status() {
           doc["maint_hour"] = configManager.maint_hour;
           doc["maint_minute"] = configManager.maint_minute;
           doc["maint_duration"] = configManager.maint_duration;
-          doc["maint_active"] = maint_active;
+          doc["maint_active"] = overrides.active(OVR_MAINTENANCE);
       }
       if (configManager.enable_boost) {
-          doc["boost_active"] = boost_active;
+          doc["boost_active"] = overrides.active(OVR_BOOST);
           doc["boost_temp"] = configManager.boost_temp;
       }
       if (configManager.enable_vacation) {
-          doc["vacation_active"] = vacation_active;
+          doc["vacation_active"] = overrides.active(OVR_VACATION);
       }
       
       char time_buf[32];
@@ -1580,6 +1566,21 @@ void publish_discovery() {
       serializeJson(doc, jsonOutput);
       mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/button/" + device_id + "_reset_defaults/config").c_str(), jsonOutput.c_str(), true);
 
+      // 13b. Clear Presets Button (Master rooms only)
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Master Clear Presets";
+      doc["default_entity_id"] = "button." + createObjectId("Master Clear Presets");
+      doc["uniq_id"] = device_id + "_clear_presets";
+      doc["ic"] = "mdi:playlist-remove";
+      doc["cmd_t"] = base_topic + "/clear_presets";
+      doc["ent_cat"] = "config";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/button/" + device_id + "_clear_presets/config").c_str(), jsonOutput.c_str(), true);
+
       // 14. Heat Demand Sensor
       doc.clear();
       device = doc.createNestedObject("dev");
@@ -1632,9 +1633,10 @@ void publish_discovery() {
 }
 
 void update_chip_temperature() {
-    // ESP32 internal temperature sensor returns degrees Fahrenheit
-    float tempF = temperatureRead();
-    chip_temperature = (tempF - 32.0) * 5.0 / 9.0;
+    // temperatureRead() already returns degrees Celsius
+    float temp = temperatureRead();
+    if (isnan(temp)) return;
+    chip_temperature = temp;
 
     if (chip_temperature > chip_temp_max) {
         chip_temp_max = chip_temperature;
@@ -1694,6 +1696,12 @@ void publish_telemetry() {
 }
 
 void check_maintenance() {
+    // Check Stop Condition first: it only needs millis(), not a synced clock
+    if (overrides.active(OVR_MAINTENANCE) &&
+        millis() - maint_start_millis > (configManager.maint_duration * 60000UL)) {
+        stop_maintenance();
+    }
+
     if (!clock_synced || !wavin.isInitialized()) return;
     
     time_t now = time(nullptr);
@@ -1705,53 +1713,25 @@ void check_maintenance() {
     if (t.tm_min != last_debug_min) {
         last_debug_min = t.tm_min;
         TelnetStream.printf("Maint Check: Now=%02d:%02d Day=%d | Cfg: Day=%d Time=%02d:%02d | LastTrig=%d Active=%d\n", 
-            t.tm_hour, t.tm_min, t.tm_wday, configManager.maint_day, configManager.maint_hour, configManager.maint_minute, last_maint_day_triggered, maint_active);
+            t.tm_hour, t.tm_min, t.tm_wday, configManager.maint_day, configManager.maint_hour, configManager.maint_minute, last_maint_day_triggered, overrides.active(OVR_MAINTENANCE));
     }
 
     // Check Start Condition (Day match, Hour match, Minute 0, Not already run today)
-    if (!maint_active && configManager.maint_day < 8) {
+    if (!overrides.active(OVR_MAINTENANCE) && configManager.maint_day < 8) {
         bool day_match = (configManager.maint_day == 7) || (t.tm_wday == configManager.maint_day);
         if (day_match && t.tm_hour == configManager.maint_hour && t.tm_min == configManager.maint_minute && last_maint_day_triggered != t.tm_yday) {
             start_maintenance();
             last_maint_day_triggered = t.tm_yday;
         }
     }
-
-    // Check Stop Condition
-    if (maint_active) {
-        if (millis() - maint_start_millis > (configManager.maint_duration * 60000UL)) {
-            stop_maintenance();
-        }
-    }
 }
 
 void start_maintenance() {
-    if (maint_active) return;
-    maint_active = true;
+    if (overrides.active(OVR_MAINTENANCE)) return;
+    TelnetStream.println("Starting Valve Maintenance (40C)...");
     maint_start_millis = millis();
-    TelnetStream.println("Starting Valve Maintenance (Setting all to 40C)...");
-    
-    for (int i = 0; i < WAVIN_CHANNELS; i++) {
-        if (!((configManager.maint_mask >> i) & 1)) continue; // Check Maintenance Mask
-        WavinChannel data = wavin.getChannelData(i);
-        if (data.hasThermostat) {
-            maint_restore_temps[i] = restorable_temp(data);
-            maint_restore_presets[i] = data.preset;
-            maint_restore_modes[i] = data.mode;
-            
-            // Ensure mode is Heat (Manual) so the 40C setpoint actually opens the valve
-            if (data.mode != "heat") {
-                wavin.setMode(i, "heat");
-                delay(100);
-            }
-
-            if (wavin.setTargetTemp(i, 40.0)) {
-                TelnetStream.printf("  CH %d set to 40.0C\n", i + 1);
-            } else {
-                TelnetStream.printf("  CH %d FAILED to set 40.0C\n", i + 1);
-            }
-            delay(100); // Delay to prevent bus congestion
-        }
+    if (!overrides.start(OVR_MAINTENANCE, configManager.maint_mask, 40.0)) {
+        TelnetStream.println("Valve Maintenance not started: no rooms available");
     }
     publish_status();
 }
@@ -1792,36 +1772,9 @@ void update_status_led() {
 }
 
 void stop_maintenance() {
-    if (!maint_active) return;
-    maint_active = false;
-    TelnetStream.println("Stopping Valve Maintenance (Restoring temps)...");
-    
-    for (int i = 0; i < WAVIN_CHANNELS; i++) {
-        if (!((configManager.maint_mask >> i) & 1)) continue; // Check Maintenance Mask
-        WavinChannel data = wavin.getChannelData(i);
-        if (data.hasThermostat) {
-            // Restore previous temp (ensure it's valid, otherwise default to 21)
-            float restore = maint_restore_temps[i];
-            if (restore < 6.0 || restore > 40.0) restore = 21.0;
-            if (wavin.setTargetTemp(i, restore)) {
-                TelnetStream.printf("  CH %d restored to %.1fC\n", i + 1, restore);
-            } else {
-                TelnetStream.printf("  CH %d FAILED to restore %.1fC\n", i + 1, restore);
-            }
-            delay(100); // Delay to prevent bus congestion
-            
-            if (maint_restore_presets[i].length() > 0 && maint_restore_presets[i] != "none" && maint_restore_presets[i] != "away") {
-                wavin.applyPreset(i, maint_restore_presets[i]);
-                delay(100);
-            }
-
-            // Restore Mode
-            if (maint_restore_modes[i].length() > 0 && maint_restore_modes[i] != "heat") {
-                wavin.setMode(i, maint_restore_modes[i]);
-                delay(100);
-            }
-        }
-    }
+    if (!overrides.active(OVR_MAINTENANCE)) return;
+    TelnetStream.println("Stopping Valve Maintenance...");
+    overrides.stop(OVR_MAINTENANCE);
     
     // Update Last Run String
     time_t now = time(nullptr);
@@ -1830,175 +1783,50 @@ void stop_maintenance() {
     char buf[32];
     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &t);
     configManager.last_maint_str = String(buf);
-    preferences.putString("last_maint", configManager.last_maint_str);
+    configManager.saveRuntimeSettings();
     
     publish_status();
 }
 
 void check_boost() {
-    if (boost_active) {
-        // 1 Hour Duration (3600000 ms)
-        if (millis() - boost_start_millis > 3600000) {
-            stop_boost();
-        }
-    }
+    // 1 Hour Duration (3600000 ms)
+    if (overrides.active(OVR_BOOST) && millis() - boost_start_millis > 3600000UL) stop_boost();
 }
 
 void start_boost() {
-    if (vacation_active) {
+    if (overrides.active(OVR_VACATION)) {
         TelnetStream.println("Cannot start Boost: Vacation Mode is active");
         return;
     }
-    if (boost_active) return;
-    boost_active = true;
+    if (overrides.active(OVR_BOOST)) return;
+    TelnetStream.printf("Starting Boost (%.1fC)...\n", configManager.boost_temp);
     boost_start_millis = millis();
-    TelnetStream.printf("Starting Boost (Setting Rooms 2-16 to %.1fC)...\n", configManager.boost_temp);
-    
-    // Loop based on Master Mask
-    for (int i = 0; i < WAVIN_CHANNELS; i++) {
-        if (!((configManager.boost_mask >> i) & 1)) continue; // Check Boost Mask
-        WavinChannel data = wavin.getChannelData(i);
-        if (data.hasThermostat) {
-            boost_restore_temps[i] = restorable_temp(data);
-            boost_restore_presets[i] = data.preset;
-            boost_restore_modes[i] = data.mode;
-            
-            if (data.mode != "heat") {
-                wavin.setMode(i, "heat");
-                delay(100);
-            }
-
-            if (wavin.setTargetTemp(i, configManager.boost_temp)) {
-                TelnetStream.printf("  CH %d set to %.1fC\n", i + 1, configManager.boost_temp);
-            }
-            delay(100);
-        }
-    }
-    publish_status();
-}
-
-void start_vacation() {
-    if (vacation_active) {
-        TelnetStream.println("Start Vacation called, but already active. Ignoring.");
-        return;
-    }
-    
-    // If Boost is active, stop it first to restore original temps before saving for vacation
-    if (boost_active) {
-        TelnetStream.println("Boost is active, stopping it before starting vacation.");
-        stop_boost();
-    }
-
-    vacation_active = true;
-    TelnetStream.println("Starting Vacation Mode...");
-    int channels_set = 0;
-
-    for (int i = 0; i < WAVIN_CHANNELS; i++) {
-        if (!((configManager.vacation_mask >> i) & 1)) continue; // Check Vacation Mask
-        WavinChannel data = wavin.getChannelData(i);
-        if (data.hasThermostat) {
-            vacation_restore_temps[i] = restorable_temp(data);
-            vacation_restore_modes[i] = data.mode;
-            TelnetStream.printf("  CH %d: Storing temp %.1fC and mode '%s'.\n", i + 1, data.targetTemp, data.mode.c_str());
-
-            if (data.mode != "heat") {
-                TelnetStream.printf("  CH %d: Setting mode to 'heat' for vacation.\n", i + 1);
-                wavin.setMode(i, "heat");
-                delay(100);
-            }
-            // Away temperature is stored on the ESP32 (setpoint only, no controller preset bits)
-            if (wavin.applyPreset(i, "away")) {
-                TelnetStream.printf("  CH %d set to %.1fC (Vacation)\n", i + 1, configManager.master_away_temp);
-                channels_set++;
-            } else {
-                TelnetStream.printf("  CH %d: FAILED to set vacation temp.\n", i + 1);
-            }
-            delay(100);
-        }
-    }
-    if (channels_set > 0) {
-        TelnetStream.println("Vacation Mode started successfully for " + String(channels_set) + " channels.");
-    } else {
-        TelnetStream.println("Warning: Vacation Mode started, but no channels were set.");
-    }
-    publish_status();
-}
-
-void stop_vacation() {
-    if (!vacation_active) {
-        TelnetStream.println("Stop Vacation called, but not active. Ignoring.");
-        return;
-    }
-    vacation_active = false;
-    TelnetStream.println("Stopping Vacation Mode...");
-    int channels_restored = 0;
-
-    for (int i = 0; i < WAVIN_CHANNELS; i++) {
-        if (!((configManager.vacation_mask >> i) & 1)) continue; // Check Vacation Mask
-        WavinChannel data = wavin.getChannelData(i);
-        if (data.hasThermostat) {
-            float restore_temp = vacation_restore_temps[i];
-            String restore_mode = vacation_restore_modes[i];
-            
-            if (restore_temp < 6.0 || restore_temp > 40.0) {
-                TelnetStream.printf("  CH %d: Invalid restore temp (%.1fC), using 21.0C.\n", i + 1, restore_temp);
-                restore_temp = 21.0;
-            }
-            
-            TelnetStream.printf("  CH %d: Restoring temp to %.1fC and mode to '%s'.\n", i + 1, restore_temp, restore_mode.c_str());
-
-            if (wavin.setTargetTemp(i, restore_temp)) {
-                channels_restored++;
-            } else {
-                TelnetStream.printf("  CH %d: FAILED to restore temp.\n", i + 1);
-            }
-            delay(100);
-            
-            if (restore_mode.length() > 0 && restore_mode != "heat") {
-                if(wavin.setMode(i, restore_mode)) {
-                    TelnetStream.printf("  CH %d: Mode restored successfully.\n", i + 1);
-                } else {
-                    TelnetStream.printf("  CH %d: FAILED to restore mode.\n", i + 1);
-                }
-                delay(100);
-            }
-        }
-    }
-    if (channels_restored > 0) {
-        TelnetStream.println("Vacation Mode stopped successfully for " + String(channels_restored) + " channels.");
-    } else {
-        TelnetStream.println("Warning: Vacation Mode stopped, but no channels were restored.");
+    if (!overrides.start(OVR_BOOST, configManager.boost_mask, configManager.boost_temp)) {
+        TelnetStream.println("Boost not started: no rooms available");
     }
     publish_status();
 }
 
 void stop_boost() {
-    if (!boost_active) return;
-    boost_active = false;
-    TelnetStream.println("Stopping Boost (Restoring temps)...");
-    
-    for (int i = 0; i < WAVIN_CHANNELS; i++) {
-        if (!((configManager.boost_mask >> i) & 1)) continue; // Check Boost Mask
-        WavinChannel data = wavin.getChannelData(i);
-        if (data.hasThermostat) {
-            float restore = boost_restore_temps[i];
-            if (restore < 6.0 || restore > 40.0) restore = 21.0;
-            
-            if (wavin.setTargetTemp(i, restore)) {
-                TelnetStream.printf("  CH %d restored to %.1fC\n", i + 1, restore);
-            }
-            delay(100);
+    if (!overrides.active(OVR_BOOST)) return;
+    TelnetStream.println("Stopping Boost...");
+    overrides.stop(OVR_BOOST);
+    publish_status();
+}
 
-            if (boost_restore_presets[i].length() > 0 && boost_restore_presets[i] != "none" && boost_restore_presets[i] != "away") {
-                wavin.applyPreset(i, boost_restore_presets[i]);
-                delay(100);
-            }
-            
-            if (boost_restore_modes[i].length() > 0 && boost_restore_modes[i] != "heat") {
-                wavin.setMode(i, boost_restore_modes[i]);
-                delay(100);
-            }
-        }
+void start_vacation() {
+    if (overrides.active(OVR_VACATION)) return;
+    if (overrides.active(OVR_BOOST)) stop_boost();
+    TelnetStream.printf("Starting Vacation Mode (%.1fC)...\n", configManager.master_away_temp);
+    if (!overrides.start(OVR_VACATION, configManager.vacation_mask, configManager.master_away_temp)) {
+        TelnetStream.println("Vacation Mode not started: no rooms available");
     }
+    publish_status();
+}
+
+void stop_vacation() {
+    if (!overrides.active(OVR_VACATION)) return;
+    TelnetStream.println("Stopping Vacation Mode...");
+    overrides.stop(OVR_VACATION);
     publish_status();
 }
