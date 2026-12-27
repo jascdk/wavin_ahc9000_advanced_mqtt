@@ -22,7 +22,16 @@ private:
     volatile bool otaFailed = false;
     String otaLastError;
 
+    // Login and same-site check. Sends the refusal itself and returns false if not allowed.
+    bool loginRequired();
+    bool authorized();
+    bool uploadAllowed();
+    void route(const char* path, HTTPMethod method, void (WebInterface::*handler)());
+
     // Handlers
+    void handleInfo();
+    void handleSettings();
+    void handleSaveSettings();
     void handleRoot();
     void handleReset();
     void handleReboot();

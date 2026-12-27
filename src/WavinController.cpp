@@ -27,6 +27,7 @@ bool WavinController::loop() {
     // Read data every 10 seconds (Heating systems are slow, 2s is overkill and blocks UI)
     if (millis() - _lastReadTime > 10000 || _lastReadTime == 0) {
         updateChannels();
+        for (int i = 0; i < WAVIN_CHANNELS; i++) updateExternal(i);
         _lastReadTime = millis();
         return true;
     }
@@ -36,6 +37,16 @@ bool WavinController::loop() {
 void WavinController::updateChannels() {
     uint16_t buffer[16]; // Increase buffer size to be safe
     TelnetStream.println("Starting Modbus Scan...");
+
+    // Read Total System Current (Category 0x00, Index 0x10, Qty 2)
+    if (readRegisters(0x00, 0x00, 0x10, 2, buffer)) {
+        uint32_t rawTotal = ((uint32_t)buffer[1] << 16) | buffer[0];
+        g_wavinTotalCurrent = rawTotal * 0.54f;
+    } else if (!_gotReply) {
+        // Do not spend many seconds on timeouts when the controller does not answer at all
+        TelnetStream.println("No answer from the controller, scan skipped");
+        return;
+    }
 
     // Only read device info if we haven't successfully read it yet
     if (_deviceInfo.address == 0) updateDeviceInfo();
@@ -47,12 +58,6 @@ void WavinController::updateChannels() {
         _deviceInfo.actuatorDuration = buffer[1];
         _deviceInfo.actuatorInfoValid = true;
         TelnetStream.printf("Built-in actuator activation: interval=%u duration=%u (raw)\n", buffer[0], buffer[1]);
-    }
-
-    // Read Total System Current (Category 0x00, Index 0x10, Qty 2)
-    if (readRegisters(0x00, 0x00, 0x10, 2, buffer)) {
-        uint32_t rawTotal = (buffer[1] << 16) | buffer[0];
-        g_wavinTotalCurrent = rawTotal * 0.54f;
     }
 
     for (int ch = 0; ch < WAVIN_CHANNELS; ch++) {
@@ -68,6 +73,8 @@ void WavinController::updateChannels() {
             
             _channels[ch].hasThermostat = (primaryElementIndex > 0);
             _channels[ch].outputActive = outputOn;
+            _channels[ch].allLost = (primaryElementReg & (1 << 10)) != 0;
+            _initialized = true;
             _channels[ch].alarmLowTriggered = (primaryElementReg & (1 << 8)) != 0;
             _channels[ch].alarmHighTriggered = (primaryElementReg & (1 << 9)) != 0;
             
@@ -93,7 +100,8 @@ void WavinController::updateChannels() {
                 int modeBits = buffer[7] & 0x07; // Bits 0-2
                 // 0=Manual, 1=Standby. Eco/Comfort mode bits are not used (thermostats only support heat/off);
                 // presets are tracked on the ESP32 as setpoints.
-                float scannedSetpoint = buffer[0] / 10.0f;
+                float scannedSetpoint = resolveSetpoint(ch, buffer[0] / 10.0f);
+                _channels[ch].lastReadMs = millis();
 
                 // The setpoint was changed on the thermostat: the room is no longer off
                 if (_channels[ch].offTemp > 0.0f && fabsf(scannedSetpoint - _channels[ch].offTemp) > 0.05f) {
@@ -101,11 +109,23 @@ void WavinController::updateChannels() {
                         scannedSetpoint, _channels[ch].offTemp);
                     _channels[ch].offTemp = 0.0f;
                     saveOff(ch);
+                    if (modeBits == 1 && writeConfig(ch, 0x000F, 0)) modeBits = 0;
                 }
 
                 if (_channels[ch].offTemp > 0.0f) {
                     _channels[ch].mode = "off";
                     _channels[ch].targetTemp = scannedSetpoint;
+                    // Ask for standby mode again if it was dropped, but do not fight forever:
+                    // the setpoint keeps the room off anyway.
+                    unsigned long sinceWrite = millis() - _channels[ch].standbyWrittenMs;
+                    if (modeBits == 1) {
+                        if (sinceWrite > 10 * STANDBY_RETRY_INTERVAL) _channels[ch].standbyRetries = 0;
+                    } else if (_channels[ch].standbyRetries < STANDBY_MAX_RETRIES && sinceWrite >= STANDBY_RETRY_INTERVAL) {
+                        _channels[ch].standbyRetries++;
+                        _channels[ch].standbyWrittenMs = millis();
+                        TelnetStream.printf("CH%d standby mode was dropped, retry %d\n", ch + 1, _channels[ch].standbyRetries);
+                        writeConfig(ch, 0x000F, 0x0001);
+                    }
                 } else if (modeBits == 1) {
                     _channels[ch].mode = "off";
                     _channels[ch].targetTemp = _channels[ch].standbyTemp;
@@ -131,6 +151,7 @@ void WavinController::updateChannels() {
                         (buffer[7] >> 15) & 1, (buffer[7] >> 14) & 1, _channels[ch].actuatorCycling);
                 }
                 _channels[ch].rawConfig = buffer[7];
+                _channels[ch].nativeStandby = (modeBits == 1);
                 
                 // Update manualTemp only if in Heat mode, or if not initialized
                 // This prevents overwriting manualTemp if the controller mirrors active setpoint to Reg 0 in other modes
@@ -139,7 +160,7 @@ void WavinController::updateChannels() {
                 } else if (_channels[ch].preset != "none") {
                     _channels[ch].manualTemp = _channels[ch].presetRestoreTemp;
                 } else if (_channels[ch].mode == "heat" || _channels[ch].manualTemp == 0.0) {
-                    _channels[ch].manualTemp = buffer[0] / 10.0f;
+                    _channels[ch].manualTemp = scannedSetpoint;
                 }
 
                 _channels[ch].locked = (buffer[7] & 0x0400) != 0; // Bit 10 (CTRL LOCK)
@@ -201,7 +222,6 @@ void WavinController::updateChannels() {
         }
         delay(20); // Small delay between channels
     }
-    _initialized = true;
 }
 
 void WavinController::updateDeviceInfo() {
@@ -234,17 +254,112 @@ WavinChannel WavinController::getChannelData(int channelIndex) {
     return _channels[channelIndex];
 }
 
-bool WavinController::writeSetpoint(int channelIndex, float temp) {
-    uint16_t rawTemp = (uint16_t)(temp * 10);
+float WavinController::clampCorrection(float temp, float corr) {
+    if (corr == 0.0f) return 0.0f;
+    float total = temp + corr;
+    if (total < 5.0f) total = 5.0f;
+    if (total > 40.0f) total = 40.0f;
+    return total - temp;
+}
+
+// Writes the user's setpoint plus the correction from an external sensor. "exact" leaves the
+// correction out (off). So does 40 degrees, which is used to open the valves fully.
+bool WavinController::writeSetpoint(int channelIndex, float temp, bool exact) {
+    Written& w = _written[channelIndex];
+    float corr = (exact || temp >= 39.95f) ? 0.0f : clampCorrection(temp, _corrWanted[channelIndex]);
+    // prevBase/prevCorr stay at the last confirmed write until this one is confirmed
+    w.base = temp;
+    w.corr = corr;
+    _writtenKnown[channelIndex] = true;
+    // Stored before the write, so the setpoint can still be told from the correction after a reboot
+    if (w.corr != 0.0f || w.prevCorr != 0.0f) saveWritten();
+
+    uint16_t rawTemp = (uint16_t)((temp + corr) * 10 + 0.5f);
     // Write to Category 0x02 (Packed Data), Page channelIndex, Index 0x00 (Manual Temp)
-    if (writeRegister(0x02, channelIndex, 0x00, rawTemp)) {
-        // Only update targetTemp if we are in Heat mode
-        if (_channels[channelIndex].mode == "heat") {
-            _channels[channelIndex].targetTemp = temp;
-        }
-        return true;
+    if (!writeRegister(0x02, channelIndex, 0x00, rawTemp)) return false;
+    w.prevBase = w.base;
+    w.prevCorr = w.corr;
+    _channels[channelIndex].correction = corr;
+    // Only update targetTemp if we are in Heat mode
+    if (_channels[channelIndex].mode == "heat") _channels[channelIndex].targetTemp = temp;
+    return true;
+}
+
+// Translates the setpoint register back to the user's setpoint
+float WavinController::resolveSetpoint(int channelIndex, float raw) {
+    Written& w = _written[channelIndex];
+    if (!_writtenKnown[channelIndex]) {
+        w.base = w.prevBase = raw;
+        w.corr = w.prevCorr = 0.0f;
+        _writtenKnown[channelIndex] = true;
+    } else if (fabsf(raw - (w.base + w.corr)) < 0.06f) {
+        w.prevBase = w.base;
+        w.prevCorr = w.corr;
+    } else if (fabsf(raw - (w.prevBase + w.prevCorr)) < 0.06f) {
+        w.base = w.prevBase; // The last write never arrived
+        w.corr = w.prevCorr;
+        saveWritten();
+    } else {
+        w.base = w.prevBase = raw - w.corr; // Changed on the wall thermostat
+        w.prevCorr = w.corr;
+        if (w.corr != 0.0f) saveWritten();
     }
-    return false;
+    _channels[channelIndex].correction = w.corr;
+    return w.base;
+}
+
+void WavinController::saveWritten() {
+    Preferences prefs;
+    prefs.begin("wavin_presets", false);
+    prefs.putBytes("written", _written, sizeof(_written));
+    prefs.end();
+}
+
+bool WavinController::isAvailable(int channelIndex) {
+    if (channelIndex < 0 || channelIndex >= WAVIN_CHANNELS) return false;
+    const WavinChannel& c = _channels[channelIndex];
+    return c.hasThermostat && c.dataValid && !c.allLost && millis() - c.lastReadMs < ROOM_TIMEOUT;
+}
+
+void WavinController::setExternalTemp(int channelIndex, float temp) {
+    if (channelIndex < 0 || channelIndex >= WAVIN_CHANNELS) return;
+    _extSeen[channelIndex] = true;
+    _extValid[channelIndex] = !isnan(temp) && temp > 0.0f && temp < 45.0f;
+    if (_extValid[channelIndex]) {
+        _extTemp[channelIndex] = temp;
+        _extSeenMs[channelIndex] = millis();
+    }
+}
+
+// The controller regulates on its own thermostat. Moving the setpoint by the difference between
+// the thermostat and the external sensor makes it regulate on the external sensor instead.
+void WavinController::updateExternal(int channelIndex) {
+    WavinChannel& c = _channels[channelIndex];
+    bool enabled = (_extMask >> channelIndex) & 1;
+    unsigned long now = millis();
+    if (_extValid[channelIndex] && now - _extSeenMs[channelIndex] >= EXT_SENSOR_TIMEOUT) _extValid[channelIndex] = false;
+    c.externalActive = enabled && _extValid[channelIndex];
+    c.externalTemp = _extTemp[channelIndex];
+    if (!isAvailable(channelIndex) || c.currentTemp <= 0.0f) return;
+
+    float& wanted = _corrWanted[channelIndex];
+    if (c.externalActive) {
+        float diff = c.currentTemp - c.externalTemp;
+        if (fabsf(diff - wanted) >= 0.4f) wanted = roundf(diff * 2.0f) / 2.0f;
+        if (wanted > EXT_MAX_CORRECTION) wanted = EXT_MAX_CORRECTION;
+        if (wanted < -EXT_MAX_CORRECTION) wanted = -EXT_MAX_CORRECTION;
+    } else if (!enabled || _extSeen[channelIndex] || now >= EXT_SENSOR_TIMEOUT) {
+        wanted = 0.0f; // Back to the wall thermostat
+    } // else: just booted and still waiting for the first value, keep the correction
+
+    if (c.mode != "heat" || c.offTemp > 0.0f || c.targetTemp >= 39.95f) return;
+    if (fabsf(clampCorrection(c.targetTemp, wanted) - _written[channelIndex].corr) < 0.05f) return;
+    if (wanted != 0.0f && _corrWritten[channelIndex] && now - _corrWrittenMs[channelIndex] < EXT_WRITE_INTERVAL) return;
+    TelnetStream.printf("CH%d external sensor: correction %.1f\n", channelIndex + 1, wanted);
+    if (writeSetpoint(channelIndex, c.targetTemp)) {
+        _corrWritten[channelIndex] = true;
+        _corrWrittenMs[channelIndex] = now;
+    }
 }
 
 bool WavinController::setTargetTemp(int channelIndex, float temp) {
@@ -253,9 +368,10 @@ bool WavinController::setTargetTemp(int channelIndex, float temp) {
         _channels[channelIndex].manualTemp = temp;
         if (_channels[channelIndex].offTemp > 0.0f) {
             _channels[channelIndex].offTemp = 0.0f;
+            saveOff(channelIndex);
+            if (!writeConfig(channelIndex, 0x000F, 0)) return false; // Leave standby mode
             _channels[channelIndex].mode = "heat";
             _channels[channelIndex].targetTemp = temp;
-            saveOff(channelIndex);
         }
         // A manual setpoint change ends any active ESP32-side preset
         if (_channels[channelIndex].preset != "none") {
@@ -342,6 +458,13 @@ void WavinController::loadPresets() {
             _channels[i].presetRestoreTemp = prefs.getFloat(("r" + String(i)).c_str(), 0.0f);
         }
     }
+    if (prefs.getBytesLength("written") == sizeof(_written)) {
+        prefs.getBytes("written", _written, sizeof(_written));
+        for (int i = 0; i < WAVIN_CHANNELS; i++) {
+            _writtenKnown[i] = (_written[i].corr != 0.0f || _written[i].prevCorr != 0.0f);
+            _corrWanted[i] = _written[i].corr;
+        }
+    }
     prefs.end();
 }
 
@@ -371,11 +494,14 @@ bool WavinController::turnOff(int channelIndex) {
     c.offRestoreTemp = c.manualTemp;
     c.offTemp = c.standbyTemp;
     saveOff(channelIndex);
-    if (!writeSetpoint(channelIndex, c.standbyTemp)) return false;
+    if (!writeSetpoint(channelIndex, c.standbyTemp, true)) return false;
     c.mode = "off";
     c.targetTemp = c.standbyTemp;
-    // MODE and SCHED ENA (bits 0-3) = manual, so the setpoint is what counts
-    return writeMaskedRegister(0x02, channelIndex, 0x07, 0, 0xFFF0);
+    // Permanent standby. If this fails, the setpoint keeps the room off and the scan retries.
+    c.standbyRetries = 0;
+    c.standbyWrittenMs = millis();
+    writeConfig(channelIndex, 0x000F, 0x0001);
+    return true;
 }
 
 bool WavinController::setOffRestoreTemp(int channelIndex, float temp) {
@@ -427,7 +553,7 @@ bool WavinController::setStandbyTemp(int channelIndex, float temp) {
         if (_channels[channelIndex].offTemp > 0.0f) {
             _channels[channelIndex].offTemp = temp;
             saveOff(channelIndex);
-            if (!writeSetpoint(channelIndex, temp)) return false;
+            if (!writeSetpoint(channelIndex, temp, true)) return false;
         }
         // If currently in standby ("off") mode, update targetTemp immediately for UI responsiveness
         if (_channels[channelIndex].mode == "off") {
@@ -523,11 +649,11 @@ bool WavinController::setMode(int channelIndex, String mode) {
     }
     if (!restoreManualSetpoint(channelIndex)) return false;
 
-    // Mask 0xFFF0 replaces bits 0-3 only: bits 0-2 are MODE, bit 3 is SCHED ENA.
+    // Only bits 0-3 are changed: bits 0-2 are MODE, bit 3 is SCHED ENA.
     // Bit 14 is FLOOR ENA (floor sensor) and must be left alone.
     // Clearing SCHED_ENA ensures the device enters a permanent (non-schedule) mode
     // and does not revert to following its weekly schedule after a few seconds.
-    if (writeMaskedRegister(0x02, channelIndex, 0x07, value, 0xFFF0)) {
+    if (writeConfig(channelIndex, 0x000F, value)) {
         _channels[channelIndex].mode = mode;
         
         // Update targetTemp immediately for UI responsiveness
@@ -554,8 +680,7 @@ bool WavinController::setMode(int channelIndex, String mode) {
 bool WavinController::setLock(int channelIndex, bool locked) {
     // Bit 10 (CTRL LOCK) blocks changes on the thermostat, bit 11 (INT LOCK) only its service
     // menu. Together they lock the thermostat completely.
-    uint16_t value = locked ? 0x0C00 : 0x0000;
-    if (writeMaskedRegister(0x02, channelIndex, 0x07, value, 0xF3FF)) {
+    if (writeConfig(channelIndex, 0x0C00, locked ? 0x0C00 : 0x0000)) {
         _channels[channelIndex].locked = locked;
         return true;
     }
@@ -611,10 +736,13 @@ bool WavinController::readResponse(uint8_t fnCode, uint8_t expectedBytes, uint16
     int totalLen = 3 + expectedBytes + 2; // Default: Header(3) + Data + CRC(2)
     uint8_t rxBuf[64];
     int idx = 0;
+    _gotReply = false;
+    _gotException = false;
 
     while (millis() - start < 500) { // Increased to 500ms for write operations
         if (_serial.available()) {
             rxBuf[idx++] = _serial.read();
+            _gotReply = true;
             
             // Check for Exception Response (Function Code + 0x80)
             // Frame: [Addr] [Fn|0x80] [ErrCode] [CRC] [CRC] = 5 bytes
@@ -645,6 +773,7 @@ bool WavinController::readResponse(uint8_t fnCode, uint8_t expectedBytes, uint16
     // Handle Exception
     if (rxBuf[1] & 0x80) {
         TelnetStream.printf("Modbus Exception Error Code: %02X\n", rxBuf[2]);
+        _gotException = true;
         return false;
     }
 
@@ -652,6 +781,7 @@ bool WavinController::readResponse(uint8_t fnCode, uint8_t expectedBytes, uint16
 
     // Only parse data for Read Function (0x43)
     if (fnCode == 0x43) {
+        if (rxBuf[2] != expectedBytes) return false;
         int dataCount = rxBuf[2] / 2;
         for (int i = 0; i < dataCount; i++) {
             dataBuffer[i] = (rxBuf[3 + i*2] << 8) | rxBuf[4 + i*2];
@@ -672,8 +802,7 @@ bool WavinController::readRegisters(uint8_t category, uint8_t page, uint8_t inde
     frame[6] = crc & 0xFF;
     frame[7] = crc >> 8;
 
-    sendPacket(frame, 8);
-    return readResponse(0x43, qty * 2, dest);
+    return transact(frame, 8, 0x43, qty * 2, dest);
 }
 
 bool WavinController::writeRegister(uint8_t category, uint8_t page, uint8_t index, uint16_t value) {
@@ -690,10 +819,9 @@ bool WavinController::writeRegister(uint8_t category, uint8_t page, uint8_t inde
     frame[8] = crc & 0xFF;
     frame[9] = crc >> 8;
 
-    sendPacket(frame, 10);
     uint16_t dummy;
     // Response is Addr(1) + Fn(1) + ByteCount(1) + Data(2) + CRC(2) = 7 bytes
-    return readResponse(0x44, 2, &dummy);
+    return transact(frame, 10, 0x44, 2, &dummy);
 }
 
 bool WavinController::writeRegisters(uint8_t category, uint8_t page, uint8_t index, uint8_t qty, uint16_t* data) {
@@ -714,32 +842,32 @@ bool WavinController::writeRegisters(uint8_t category, uint8_t page, uint8_t ind
     frame[len - 2] = crc & 0xFF;
     frame[len - 1] = crc >> 8;
 
-    sendPacket(frame, len);
     uint16_t dummy;
     // For Write Multiple (0x44) with Qty > 1 (like Clock), the device echoes the data.
     // Response: Addr(1) + Fn(1) + ByteCount(1) + Data(Qty*2) + CRC(2)
     // readResponse adds 3 (Header) + 2 (CRC) to expectedBytes.
-    return readResponse(0x44, qty * 2, &dummy);
+    return transact(frame, len, 0x44, qty * 2, &dummy);
 }
 
-bool WavinController::writeMaskedRegister(uint8_t category, uint8_t page, uint8_t index, uint16_t value, uint16_t mask) {
-    uint8_t frame[12];
-    frame[0] = WAVIN_MODBUS_ADDRESS;
-    frame[1] = 0x45;
-    frame[2] = category;
-    frame[3] = index;
-    frame[4] = page;
-    frame[5] = 1;
-    frame[6] = value >> 8;
-    frame[7] = value & 0xFF;
-    frame[8] = mask >> 8;
-    frame[9] = mask & 0xFF;
-    uint16_t crc = calculateCRC(frame, 10);
-    frame[10] = crc & 0xFF;
-    frame[11] = crc >> 8;
+// Sends a request and reads the answer. A lost or damaged answer is tried once more;
+// all requests can safely be repeated.
+bool WavinController::transact(uint8_t* frame, uint8_t len, uint8_t fnCode, uint8_t expectedBytes, uint16_t* dest) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) delay(20);
+        sendPacket(frame, len);
+        if (readResponse(fnCode, expectedBytes, dest)) return true;
+        if (_gotException) return false; // The controller refused it, no point in repeating
+    }
+    return false;
+}
 
-    sendPacket(frame, 12);
-    uint16_t dummy;
-    // Response is Addr(1) + Fn(1) + ByteCount(1) + Data(2) + CRC(2) = 7 bytes
-    return readResponse(0x45, 2, &dummy);
+// Changes selected bits of the configuration register (0x07) by writing the whole register.
+// Mode changes made with the masked write command (0x45) were dropped again within one scan.
+bool WavinController::writeConfig(int channelIndex, uint16_t clearBits, uint16_t setBits) {
+    uint16_t current;
+    if (!readRegisters(0x02, channelIndex, 0x07, 1, &current)) return false;
+    uint16_t next = (current & ~clearBits) | setBits;
+    if (next == current) return true;
+    next &= 0x7E0F; // Bit 15 is read only and bits 4-8 are not implemented
+    return writeRegister(0x02, channelIndex, 0x07, next);
 }

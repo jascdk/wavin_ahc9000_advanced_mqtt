@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.6.0]
+
+- **Off** uses the controller's own standby mode again, now written as a whole register (0x44) instead of with the masked write (0x45). If the standby mode is dropped, it is requested again up to 3 times, and the setpoint keeps the room at the standby temperature in any case. The attributes `native_standby` and `standby_retries` show what happens.
+- **External room sensors** (off by default): chosen rooms can follow a temperature sent from Home Assistant instead of the wall thermostat. At most one correction per hour and 3 °C, and back to the wall thermostat after 30 minutes without a value.
+- **Login** for the web interface (user `admin`, password chosen under Settings), also used for ArduinoOTA. Forms submitted from other web sites are refused. The backup only contains the MQTT password when login is on.
+- Rooms are shown as unavailable when the thermostat is lost or the room cannot be read for a minute.
+- Lost or damaged Modbus answers are tried once more, and a scan is skipped when the controller does not answer at all, so the gateway stays responsive.
+- The lock is also written as a whole register.
+
 ## [2.5.2]
 
 - "Check for Updates" reads the GitHub answer as HTTP/1.0, so a chunked answer cannot break the version check, uses 15 second timeouts (they were set to 15000 seconds), and only installs firmware from this project's own releases.

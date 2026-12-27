@@ -153,24 +153,113 @@ String getSystemInfoHTML() {
 
 WebInterface::WebInterface(int port) : server(port) {}
 
+bool WebInterface::loginRequired() {
+    return strlen(configManager.web_pass) > 0;
+}
+
+// Other web sites must not be able to submit forms here through a browser that is logged in
+static bool sameSite(WebServer& server) {
+    if (server.method() != HTTP_POST || !server.hasHeader("Origin")) return true;
+    String origin = server.header("Origin");
+    if (origin.length() == 0) return true;
+    int start = origin.indexOf("://");
+    return start > 0 && origin.substring(start + 3) == server.hostHeader();
+}
+
+bool WebInterface::uploadAllowed() {
+    return sameSite(server) && (!loginRequired() || server.authenticate("admin", configManager.web_pass));
+}
+
+bool WebInterface::authorized() {
+    if (!sameSite(server)) {
+        server.send(403, "text/plain", "Request from another site refused");
+        return false;
+    }
+    if (!uploadAllowed()) {
+        server.requestAuthentication(BASIC_AUTH, "Wavin Gateway");
+        return false;
+    }
+    return true;
+}
+
+void WebInterface::route(const char* path, HTTPMethod method, void (WebInterface::*handler)()) {
+    server.on(path, method, [this, handler]() { if (authorized()) (this->*handler)(); });
+}
+
 void WebInterface::begin() {
-    server.on("/", HTTP_GET, std::bind(&WebInterface::handleRoot, this));
-    server.on("/info", HTTP_GET, [this]() {
-        this->server.send(200, "text/html", getSystemInfoHTML());
-    });
-    server.on("/reset", HTTP_POST, std::bind(&WebInterface::handleReset, this));
-    server.on("/reboot", HTTP_POST, std::bind(&WebInterface::handleReboot, this));
-    server.on("/update", HTTP_POST, std::bind(&WebInterface::handleUpdate, this), std::bind(&WebInterface::handleUpdateUpload, this));
-    server.on("/github_check", HTTP_POST, std::bind(&WebInterface::handleGitHubCheck, this));
-    server.on("/github_update", HTTP_POST, std::bind(&WebInterface::handleGitHubUpdate, this));
-    server.on("/ota_status", HTTP_GET, std::bind(&WebInterface::handleOtaStatus, this));
-    server.on("/toggle_telnet", HTTP_POST, std::bind(&WebInterface::handleToggleTelnet, this));
-    server.on("/toggle_dark_mode", HTTP_POST, std::bind(&WebInterface::handleToggleDarkMode, this));
-    server.on("/discovery", HTTP_POST, std::bind(&WebInterface::handleDiscovery, this));
-    server.on("/backup", HTTP_GET, std::bind(&WebInterface::handleBackup, this));
-    server.on("/restore", HTTP_POST, std::bind(&WebInterface::handleRestore, this), std::bind(&WebInterface::handleRestoreUpload, this));
-    
+    static const char* headers[] = {"Origin"};
+    server.collectHeaders(headers, 1);
+
+    route("/", HTTP_GET, &WebInterface::handleRoot);
+    route("/info", HTTP_GET, &WebInterface::handleInfo);
+    route("/settings", HTTP_GET, &WebInterface::handleSettings);
+    route("/settings", HTTP_POST, &WebInterface::handleSaveSettings);
+    route("/reset", HTTP_POST, &WebInterface::handleReset);
+    route("/reboot", HTTP_POST, &WebInterface::handleReboot);
+    route("/github_check", HTTP_POST, &WebInterface::handleGitHubCheck);
+    route("/github_update", HTTP_POST, &WebInterface::handleGitHubUpdate);
+    route("/ota_status", HTTP_GET, &WebInterface::handleOtaStatus);
+    route("/toggle_telnet", HTTP_POST, &WebInterface::handleToggleTelnet);
+    route("/toggle_dark_mode", HTTP_POST, &WebInterface::handleToggleDarkMode);
+    route("/discovery", HTTP_POST, &WebInterface::handleDiscovery);
+    route("/backup", HTTP_GET, &WebInterface::handleBackup);
+    // Uploads are handled while they arrive, so they check the login themselves as well
+    server.on("/update", HTTP_POST, [this]() { if (authorized()) handleUpdate(); }, [this]() { if (uploadAllowed()) handleUpdateUpload(); });
+    server.on("/restore", HTTP_POST, [this]() { if (authorized()) handleRestore(); }, [this]() { if (uploadAllowed()) handleRestoreUpload(); });
+
     server.begin();
+}
+
+void WebInterface::handleInfo() {
+    server.send(200, "text/html", getSystemInfoHTML());
+}
+
+static const char* SETTINGS_HEAD =
+    "<html><head><title>Settings</title><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>"
+    "<style>body{font-family:sans-serif;padding:20px;background:#f0f2f5;color:#333;}.card{background:white;padding:20px;border-radius:8px;max-width:500px;margin:0 auto;}"
+    "input{width:100%;padding:8px;margin:4px 0 14px;box-sizing:border-box;}button{background:#005eb8;color:white;padding:10px 20px;border:none;border-radius:4px;font-size:16px;}"
+    ".help{color:#666;font-size:0.9em;}</style></head><body><div class='card'>";
+
+void WebInterface::handleSettings() {
+    String html = SETTINGS_HEAD;
+    html += "<h2>Settings</h2><form method='POST' action='/settings'>";
+    html += "<h3>Login</h3><p class='help'>";
+    html += loginRequired() ? "Login is <b>on</b>. The user name is <b>admin</b>." : "Login is <b>off</b>: everyone on your network can use this page. The user name will be <b>admin</b>.";
+    html += " Leave the fields empty to change nothing. If you forget the password, hold the BOOT button for 3 seconds during startup (this resets all settings).</p>";
+    html += "New password (8-32 characters)<input type='password' name='pass' minlength='8' maxlength='32' autocomplete='new-password'>";
+    html += "Repeat password<input type='password' name='pass2' maxlength='32' autocomplete='new-password'>";
+    html += "<h3>External room sensors</h3><p class='help'>Rooms that follow a temperature sent from Home Assistant instead of the wall thermostat, e.g. <b>2, 5-7</b>. Each room gets an \"External Temp\" number entity that must be updated at least every 30 minutes.</p>";
+    html += "Rooms<input type='text' name='ext_rooms' maxlength='60' value='" + String(configManager.ext_rooms_str) + "'>";
+    html += "<p class='help'>";
+    for (int i = 0; i < WAVIN_CHANNELS; i++) {
+        if (wavin.getChannelData(i).hasThermostat) html += String(i + 1) + ": " + String(configManager.room_names[i]) + "<br>";
+    }
+    html += "</p><button type='submit'>Save</button></form><p><a href='/'>Back</a></p></div></body></html>";
+    server.send(200, "text/html", html);
+}
+
+void WebInterface::handleSaveSettings() {
+    String pass = server.arg("pass");
+    String rooms = server.arg("ext_rooms");
+    rooms.trim();
+    String error = "";
+    if (pass != server.arg("pass2")) error = "The two passwords are not the same.";
+    else if (pass.length() > 0 && (pass.length() < 8 || pass.length() > 32)) error = "The password must have 8-32 characters.";
+    if (rooms.length() > 60) error = "The room list is too long.";
+    for (size_t i = 0; i < rooms.length(); i++) {
+        char ch = rooms[i];
+        if (!isDigit(ch) && ch != ',' && ch != '-' && ch != ' ') error = "Rooms may only contain numbers, commas and dashes.";
+    }
+    if (error != "") {
+        server.send(400, "text/html", String(SETTINGS_HEAD) + "<h2>Not saved</h2><p>" + error + "</p><p><a href='/settings'>Back</a></p></div></body></html>");
+        return;
+    }
+    if (pass.length() > 0) strlcpy(configManager.web_pass, pass.c_str(), sizeof(configManager.web_pass));
+    strlcpy(configManager.ext_rooms_str, rooms.c_str(), sizeof(configManager.ext_rooms_str));
+    configManager.save();
+    wavin.setExternalMask(configManager.ext_mask);
+    if (mqtt.connected()) publish_discovery();
+    server.send(200, "text/html", String(SETTINGS_HEAD) + "<h2>Saved</h2><p><a href='/'>Back to Dashboard</a></p></div></body></html>");
 }
 
 void WebInterface::handleClient() {
@@ -228,6 +317,7 @@ void WebInterface::handleRoot() {
   if (roomListHtml == "") roomListHtml = "<div class='help' style='text-align:center; padding:20px;'>No thermostats detected yet.<br>Wait for next scan...</div>";
   roomListHtml += "<div style='margin-top:20px; text-align:center;'><a href='/info' style='color:var(--primary-color); text-decoration:none; font-weight:500;'>System Information &raquo;</a></div>";
   html.replace("%ROOM_LIST%", roomListHtml);
+  html.replace("%LOGIN_STATUS%", loginRequired() ? "<span class='status-ok'>On</span>" : "<span class='status-err'>Off</span>");
 
   html.replace("%DARK_MODE_CLASS%", configManager.enable_dark_mode ? "dark" : "");
   html.replace("%DARK_MODE_CHECKED%", configManager.enable_dark_mode ? "checked" : "");
@@ -241,7 +331,8 @@ void WebInterface::handleBackup() {
   doc["mqtt_server"] = configManager.mqtt_server;
   doc["mqtt_port"] = configManager.mqtt_port;
   doc["mqtt_user"] = configManager.mqtt_user;
-  doc["mqtt_pass"] = configManager.mqtt_pass;
+  // The password is only included when the page is protected by a login
+  if (loginRequired()) doc["mqtt_pass"] = configManager.mqtt_pass;
   doc["mqtt_prefix"] = configManager.mqtt_discovery_prefix;
   doc["timezone"] = configManager.timezone;
   doc["enable_telnet"] = configManager.enable_telnet;
@@ -253,6 +344,7 @@ void WebInterface::handleBackup() {
   doc["vacation_rooms_str"] = configManager.vacation_rooms_str;
   doc["maint_rooms_str"] = configManager.maint_rooms_str;
   doc["lock_rooms_str"] = configManager.lock_rooms_str;
+  doc["ext_rooms_str"] = configManager.ext_rooms_str;
   doc["eco_rooms_str"] = configManager.eco_rooms_str;
   doc["comfort_rooms_str"] = configManager.comfort_rooms_str;
 
@@ -325,6 +417,7 @@ void WebInterface::handleRestore() {
     if (doc.containsKey("vacation_rooms_str")) strlcpy(configManager.vacation_rooms_str, doc["vacation_rooms_str"], sizeof(configManager.vacation_rooms_str));
     if (doc.containsKey("maint_rooms_str")) strlcpy(configManager.maint_rooms_str, doc["maint_rooms_str"], sizeof(configManager.maint_rooms_str));
     if (doc.containsKey("lock_rooms_str")) strlcpy(configManager.lock_rooms_str, doc["lock_rooms_str"], sizeof(configManager.lock_rooms_str));
+    if (doc.containsKey("ext_rooms_str")) strlcpy(configManager.ext_rooms_str, doc["ext_rooms_str"], sizeof(configManager.ext_rooms_str));
     if (doc.containsKey("eco_rooms_str")) strlcpy(configManager.eco_rooms_str, doc["eco_rooms_str"], sizeof(configManager.eco_rooms_str));
     if (doc.containsKey("comfort_rooms_str")) strlcpy(configManager.comfort_rooms_str, doc["comfort_rooms_str"], sizeof(configManager.comfort_rooms_str));
     

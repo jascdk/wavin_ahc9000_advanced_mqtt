@@ -162,6 +162,7 @@ void setup() {
 
   // Wavin Controller Init (Initialize Serial AFTER any loopback tests)
   wavin.begin(RS485_RX_PIN, RS485_TX_PIN);
+  wavin.setExternalMask(configManager.ext_mask);
   overrides.begin(); // Resumes vacation / rolls back interrupted maintenance or boost
   overrides.setTemp(OVR_VACATION, configManager.master_away_temp);
   wavin.setPresetTemp("eco", configManager.master_eco_temp);
@@ -177,6 +178,7 @@ void setup() {
 
   // OTA Setup
   ArduinoOTA.setHostname("WavinGateway");
+  if (strlen(configManager.web_pass) > 0) ArduinoOTA.setPassword(configManager.web_pass);
   ArduinoOTA.begin();
 
   webInterface.begin();
@@ -495,6 +497,7 @@ void reconnect_mqtt() {
     mqtt.subscribe((baseTopic + "set_master_away_temp").c_str());
     mqtt.subscribe((baseTopic + "set_holiday_temp").c_str());
     mqtt.subscribe((baseTopic + "set_lock").c_str());
+    mqtt.subscribe((baseTopic + "set_external_temp").c_str());
     mqtt.subscribe((baseTopic + "set_min_temp").c_str());
     mqtt.subscribe((baseTopic + "set_max_temp").c_str());
     mqtt.subscribe((baseTopic + "set_alarm_low").c_str());
@@ -695,6 +698,11 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
   else if (command == "set_preset") {
       overrides.userSetPreset(channel, message);
   }
+  else if (command == "set_external_temp") {
+      // Anything that is not a number (e.g. "unavailable") counts as a missing sensor
+      bool number = message.length() > 0 && (isDigit(message[0]) || message[0] == '-');
+      wavin.setExternalTemp(channel, number ? message.toFloat() : NAN);
+  }
   else if (command == "set_lock") wavin.setLock(channel, (message == "ON"));
   else if (command == "set_min_temp") wavin.setMinTemp(channel, message.toFloat());
   else if (command == "set_max_temp") wavin.setMaxTemp(channel, message.toFloat());
@@ -719,7 +727,12 @@ void publish_status() {
 
     String base = "wavin/" + mac + "/" + String(i + 1);
     
-    mqtt.publish((base + "/current_temp").c_str(), String(data.currentTemp, 1).c_str());
+    mqtt.publish((base + "/availability").c_str(), wavin.isAvailable(i) ? "online" : "offline", true);
+    float roomTemp = data.externalActive ? data.externalTemp : data.currentTemp;
+    mqtt.publish((base + "/current_temp").c_str(), String(roomTemp, 1).c_str());
+    if ((configManager.ext_mask >> i) & 1) {
+        mqtt.publish((base + "/external_temp").c_str(), data.externalActive ? String(data.externalTemp, 1).c_str() : "None");
+    }
     mqtt.publish((base + "/target_temp").c_str(), String(data.targetTemp, 1).c_str());
     mqtt.publish((base + "/battery").c_str(), String(data.batteryLevel).c_str());
     mqtt.publish((base + "/rssi").c_str(), String(data.rssi, 0).c_str());
@@ -761,7 +774,15 @@ void publish_status() {
     doc["valve_active"] = data.outputActive;
     doc["alarm_low_triggered"] = data.alarmLowTriggered;
     doc["alarm_high_triggered"] = data.alarmHighTriggered;
-    doc["current_temp"] = data.currentTemp;
+    doc["current_temp"] = roomTemp;
+    if ((configManager.ext_mask >> i) & 1) {
+        doc["thermostat_temp"] = data.currentTemp;
+        doc["external_sensor_active"] = data.externalActive;
+        doc["setpoint_correction"] = data.correction;
+    }
+    doc["available"] = wavin.isAvailable(i);
+    doc["native_standby"] = data.nativeStandby;
+    doc["standby_retries"] = data.standbyRetries;
     doc["target_temp"] = data.targetTemp;
     doc["comfort_temp"] = configManager.master_comfort_temp;
     doc["eco_temp"] = configManager.master_eco_temp;
@@ -806,9 +827,9 @@ void publish_status() {
   for (int i = 0; i < WAVIN_CHANNELS; i++) {
       if (!((configManager.master_mask >> i) & 1)) continue;
       WavinChannel data = wavin.getChannelData(i);
-      if (!data.hasThermostat) continue;
+      if (!wavin.isAvailable(i)) continue;
       
-      sumCurrent += data.currentTemp;
+      sumCurrent += data.externalActive ? data.externalTemp : data.currentTemp;
       sumTarget += data.targetTemp;
       sumMin += data.minTemp;
       sumMax += data.maxTemp;
@@ -955,6 +976,20 @@ String createObjectId(String name) {
     return out;
 }
 
+// A room entity is available when both the gateway and the room's thermostat are
+static void add_room_availability(JsonDocument& doc, const String& lwt_topic, const String& base_topic) {
+    doc["avty_mode"] = "all";
+    JsonArray list = doc.createNestedArray("avty");
+    JsonObject gateway = list.createNestedObject();
+    gateway["t"] = lwt_topic;
+    gateway["pl_avail"] = "Online";
+    gateway["pl_not_avail"] = "Offline";
+    JsonObject room = list.createNestedObject();
+    room["t"] = base_topic + "/availability";
+    room["pl_avail"] = "online";
+    room["pl_not_avail"] = "offline";
+}
+
 void publish_discovery() {
   String mac = WiFi.macAddress();
   String cleanMac = mac;
@@ -985,9 +1020,7 @@ void publish_discovery() {
     doc["name"] = String(configManager.room_names[i]); // Name entity as the Room Name
     doc["default_entity_id"] = "climate." + createObjectId(String(configManager.room_names[i]));
     doc["uniq_id"] = device_id + "_climate";
-    doc["avty_t"] = lwt_topic;
-    doc["pl_avail"] = "Online";
-    doc["pl_not_avail"] = "Offline";
+    add_room_availability(doc, lwt_topic, base_topic);
     doc["dev_cla"] = "climate";
     doc["mode_cmd_t"] = base_topic + "/set_mode";
     doc["mode_stat_t"] = base_topic + "/attributes";
@@ -1040,6 +1073,7 @@ void publish_discovery() {
     doc["name"] = String(configManager.room_names[i]) + " Battery";
     doc["default_entity_id"] = "sensor." + createObjectId(String(configManager.room_names[i]) + " Battery");
     doc["uniq_id"] = device_id + "_battery";
+    add_room_availability(doc, lwt_topic, base_topic);
     doc["dev_cla"] = "battery";
     doc["unit_of_meas"] = "%";
     doc["stat_t"] = base_topic + "/battery";
@@ -1059,6 +1093,7 @@ void publish_discovery() {
     doc["name"] = String(configManager.room_names[i]) + " Valve";
     doc["default_entity_id"] = "binary_sensor." + createObjectId(String(configManager.room_names[i]) + " Valve");
     doc["uniq_id"] = device_id + "_valve";
+    add_room_availability(doc, lwt_topic, base_topic);
     doc["dev_cla"] = "opening";
     doc["stat_t"] = base_topic + "/valve";
     jsonOutput = "";
@@ -1076,6 +1111,7 @@ void publish_discovery() {
     doc["name"] = String(configManager.room_names[i]) + " Lock";
     doc["default_entity_id"] = "switch." + createObjectId(String(configManager.room_names[i]) + " Lock");
     doc["uniq_id"] = device_id + "_lock";
+    add_room_availability(doc, lwt_topic, base_topic);
     doc["ic"] = "mdi:lock";
     doc["cmd_t"] = base_topic + "/set_lock";
     doc["stat_t"] = base_topic + "/lock";
@@ -1096,6 +1132,7 @@ void publish_discovery() {
         doc["name"] = String(configManager.room_names[i]) + " Floor Temp";
         doc["default_entity_id"] = "sensor." + createObjectId(String(configManager.room_names[i]) + " Floor Temp");
         doc["uniq_id"] = device_id + "_floor_temp";
+        add_room_availability(doc, lwt_topic, base_topic);
         doc["dev_cla"] = "temperature";
         doc["unit_of_meas"] = "°C";
         doc["stat_t"] = base_topic + "/floor_temp";
@@ -1103,9 +1140,33 @@ void publish_discovery() {
         serializeJson(doc, jsonOutput);
         mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_floor/config").c_str(), jsonOutput.c_str(), true);
     }
+
+    // 6. External Temperature (only for rooms chosen under Settings; an empty config removes it)
+    String extTopic = String(configManager.mqtt_discovery_prefix) + "/number/" + device_id + "_external_temp/config";
+    if ((configManager.ext_mask >> i) & 1) {
+        doc.clear();
+        device = doc.createNestedObject("dev");
+        device["ids"] = main_device_id;
+
+        doc["name"] = String(configManager.room_names[i]) + " External Temp";
+        doc["default_entity_id"] = "number." + createObjectId(String(configManager.room_names[i]) + " External Temp");
+        doc["uniq_id"] = device_id + "_external_temp";
+        add_room_availability(doc, lwt_topic, base_topic);
+        doc["dev_cla"] = "temperature";
+        doc["unit_of_meas"] = "°C";
+        doc["cmd_t"] = base_topic + "/set_external_temp";
+        doc["stat_t"] = base_topic + "/external_temp";
+        doc["min"] = 1; doc["max"] = 44; doc["step"] = 0.1;
+        doc["mode"] = "box";
+        doc["ent_cat"] = "config";
+        jsonOutput = "";
+        serializeJson(doc, jsonOutput);
+        mqtt.publish(extTopic.c_str(), jsonOutput.c_str(), true);
+    } else {
+        mqtt.publish(extTopic.c_str(), "", true);
+    }
   }
 
-  // Master Climate Entity (Rooms 2-11)
   {
       String device_id = "wavin_" + cleanMac + "_master";
       String base_topic = "wavin/" + mac + "/master";
