@@ -99,7 +99,7 @@ You can access the gateway's dashboard by visiting its IP address in a browser.
 
 *   **Dashboard**: View Uptime, WiFi Signal (RSSI), MQTT Status, and System Time.
 *   **Firmware Update**: Upload a `.bin` file to update the device over-the-air (OTA).
-*   **Check for Updates**: One-click check against GitHub releases to download and install the latest firmware.
+*   **Check for Updates**: One-click check against GitHub releases to download and install the latest firmware. A new release is published automatically when `FIRMWARE_VERSION` in `src/AppConfig.h` is raised on `main`.
 *   **Debug**: Toggle Telnet logging on/off to save resources when not debugging.
 *   **System Control**: Reboot or Factory Reset the device.
 
@@ -119,7 +119,7 @@ The **Master Climate** entity allows you to control multiple rooms at once.
 *   **Target Temp**: Sets the setpoint for all "Master Rooms".
 *   **Min/Max Limits**: Restricts the temperature range users can set on physical thermostats.
 *   **Alarms**: Sets High/Low temperature alarm thresholds.
-*   **Lock**: Locks the physical interface of the thermostats (configurable via "Lock Rooms Mask").
+*   **Lock**: Blocks changes and the menu on the thermostats (CTRL LOCK + INT LOCK, configurable via "Lock Rooms Mask").
 
 ### 🌡️ Boost Mode
 *   **What it does**: Sets selected rooms to a high temperature (configurable, default 24°C) for 1 hour.
@@ -131,10 +131,20 @@ The **Master Climate** entity allows you to control multiple rooms at once.
 *   **Why**: the room thermostats only support heat/off, and the controller reverted Eco/Comfort mode bits within one scan.
 *   The active preset is tracked per room on the ESP32 (and survives reboots). Changing a preset temperature updates the setpoint of rooms where that preset is active. If the setpoint is changed manually (thermostat or app) the preset is cleared and the room shows plain "heat"; selecting "none" restores the last manual setpoint.
 
+*   The **Master Clear Presets** button ends the preset on all Master rooms. Rooms that are off stay off, and vacation keeps running.
+
+### ⏻ Turning a room off
+*   "Off" holds the room at the standby temperature (`Master Standby Temp`) and remembers the setpoint for when it is turned on again. Changing the setpoint on the wall thermostat turns the room on.
+
 ### ✈️ Vacation Mode
 *   **How to use**: Select the **"Away"** preset on the **Master Climate** entity in Home Assistant.
 *   **Effect**: Sets all configured rooms to the "Master Away Temp" (default 16°C, stored on the ESP32).
 *   **Configuration**: Use the "Vacation Rooms" mask in setup to define which rooms are affected.
+
+### 🔁 How Boost, Vacation and Valve Maintenance interact
+*   If several cover the same room, the priority is maintenance, then boost, then vacation. When one ends, the room goes to the next, and finally back to your own setpoint, preset and on/off state.
+*   Setting a temperature, mode or preset on a room from Home Assistant takes that room out of them. Doing so on the Master entity ends vacation. Changes made on the wall thermostat are overwritten when boost, vacation or maintenance ends.
+*   After a reboot, vacation continues, while boost and maintenance end and the rooms are restored.
 
 ### 🔧 Valve Maintenance
 *   **What it does**: Prevents valves from getting stuck by opening them fully for a short period.
@@ -144,7 +154,7 @@ The **Master Climate** entity allows you to control multiple rooms at once.
 ## Troubleshooting
 
 **Q: Comfort/Eco preset shows "heat" again after a short while?**
-A: Presets are ESP32-side setpoints. The preset is cleared when the setpoint read back from the controller no longer matches the preset temperature (e.g. it was changed on the thermostat or the preset temperature differs). Enable Telnet debugging (`nc <gateway-ip> 23`) and look for `preset '...' cleared` lines and `mode reg 0x07` (raw mode register, with schedule bit 14).
+A: Presets are ESP32-side setpoints. The preset is cleared when the setpoint read back from the controller no longer matches the preset temperature (e.g. it was changed on the thermostat or the preset temperature differs). Enable Telnet debugging (`nc <gateway-ip> 23`) and look for `preset '...' cleared` lines and `mode reg 0x07` (raw mode register: `sched` is bit 3, `floorEna` is bit 14).
 
 **Q: I don't see all my rooms?**
 A: The gateway only creates entities for channels that have a thermostat connected. Check your wiring or perform a new scan by rebooting the ESP32.

@@ -10,6 +10,7 @@ public:
     ConfigManager();
     void begin();
     void save();
+    void saveRuntimeSettings(); // Settings that can be changed over MQTT
     void reset();
     void updateMasks();
 

@@ -40,6 +40,15 @@ void WavinController::updateChannels() {
     // Only read device info if we haven't successfully read it yet
     if (_deviceInfo.address == 0) updateDeviceInfo();
 
+    // Built-in actuator activation (Category 0x00, Index 0x1C interval, 0x1D duration). Read only:
+    // the documentation says seconds, which has not been verified on a real controller.
+    if (!_deviceInfo.actuatorInfoValid && readRegisters(0x00, 0x00, 0x1C, 2, buffer)) {
+        _deviceInfo.actuatorInterval = buffer[0];
+        _deviceInfo.actuatorDuration = buffer[1];
+        _deviceInfo.actuatorInfoValid = true;
+        TelnetStream.printf("Built-in actuator activation: interval=%u duration=%u (raw)\n", buffer[0], buffer[1]);
+    }
+
     // Read Total System Current (Category 0x00, Index 0x10, Qty 2)
     if (readRegisters(0x00, 0x00, 0x10, 2, buffer)) {
         uint32_t rawTotal = (buffer[1] << 16) | buffer[0];
@@ -53,6 +62,7 @@ void WavinController::updateChannels() {
             bool outputOn = (buffer[0] & (1 << 4)); // Bit 4 is Output/Valve Active
             g_wavinChannelCurrent[ch] = buffer[1] * 0.54f; // Index 0x01 is Current
             _channels[ch].isLost = (buffer[0] & (1 << 11)) != 0; // Bit 11 is LOST flag
+            _channels[ch].actuatorCycling = (buffer[0] & (1 << 13)) != 0; // Bit 13 is ACT ENAB
             uint16_t primaryElementReg = buffer[2];
             int primaryElementIndex = primaryElementReg & 0x3F; // Lower 6 bits
             
@@ -84,7 +94,19 @@ void WavinController::updateChannels() {
                 // 0=Manual, 1=Standby. Eco/Comfort mode bits are not used (thermostats only support heat/off);
                 // presets are tracked on the ESP32 as setpoints.
                 float scannedSetpoint = buffer[0] / 10.0f;
-                if (modeBits == 1) {
+
+                // The setpoint was changed on the thermostat: the room is no longer off
+                if (_channels[ch].offTemp > 0.0f && fabsf(scannedSetpoint - _channels[ch].offTemp) > 0.05f) {
+                    TelnetStream.printf("CH%d no longer off (setpoint %.1f != %.1f)\n", ch + 1,
+                        scannedSetpoint, _channels[ch].offTemp);
+                    _channels[ch].offTemp = 0.0f;
+                    saveOff(ch);
+                }
+
+                if (_channels[ch].offTemp > 0.0f) {
+                    _channels[ch].mode = "off";
+                    _channels[ch].targetTemp = scannedSetpoint;
+                } else if (modeBits == 1) {
                     _channels[ch].mode = "off";
                     _channels[ch].targetTemp = _channels[ch].standbyTemp;
                 } else {
@@ -104,20 +126,23 @@ void WavinController::updateChannels() {
                 }
 
                 if (_channels[ch].hasThermostat) {
-                    TelnetStream.printf("CH%d mode reg 0x07 = 0x%04X (modeBits=%d, bit3=%d, sched(bit14)=%d, lock=%d)\n",
-                        ch + 1, buffer[7], modeBits, (buffer[7] >> 3) & 1, (buffer[7] >> 14) & 1, (buffer[7] >> 11) & 1);
+                    TelnetStream.printf("CH%d mode reg 0x07 = 0x%04X (modeBits=%d, sched=%d, ctrlLock=%d, intLock=%d, floorSens=%d, floorEna=%d) actCycle=%d\n",
+                        ch + 1, buffer[7], modeBits, (buffer[7] >> 3) & 1, (buffer[7] >> 10) & 1, (buffer[7] >> 11) & 1,
+                        (buffer[7] >> 15) & 1, (buffer[7] >> 14) & 1, _channels[ch].actuatorCycling);
                 }
                 _channels[ch].rawConfig = buffer[7];
                 
                 // Update manualTemp only if in Heat mode, or if not initialized
                 // This prevents overwriting manualTemp if the controller mirrors active setpoint to Reg 0 in other modes
-                if (_channels[ch].preset != "none") {
+                if (_channels[ch].offTemp > 0.0f) {
+                    _channels[ch].manualTemp = _channels[ch].offRestoreTemp;
+                } else if (_channels[ch].preset != "none") {
                     _channels[ch].manualTemp = _channels[ch].presetRestoreTemp;
                 } else if (_channels[ch].mode == "heat" || _channels[ch].manualTemp == 0.0) {
                     _channels[ch].manualTemp = buffer[0] / 10.0f;
                 }
 
-                _channels[ch].intLock = (buffer[7] & 0x0800) != 0; // Bit 11
+                _channels[ch].locked = (buffer[7] & 0x0400) != 0; // Bit 10 (CTRL LOCK)
 
                 // Index 0x08 & 0x09: Min/Max Temp
                 _channels[ch].minTemp = buffer[8] / 10.0f;
@@ -131,6 +156,7 @@ void WavinController::updateChannels() {
                 _channels[ch].alarmLowTemp = (int16_t)buffer[12] / 10.0f;
                 _channels[ch].alarmHighTemp = buffer[13] / 10.0f;
                 _channels[ch].hysteresis = buffer[14] / 10.0f;
+                _channels[ch].dataValid = true;
             }
 
             delay(10); // Give controller time to breathe
@@ -151,6 +177,7 @@ void WavinController::updateChannels() {
 
                     // Floor Temp (Index 0x05 is at buffer[1])
                     uint16_t rawFloor = buffer[1];
+                    _channels[ch].hasFloorTemp = (rawFloor != 0x7FFF);
                     if (rawFloor != 0x7FFF) {
                         _channels[ch].floorTemp = (int16_t)rawFloor / 10.0f;
                     }
@@ -169,6 +196,7 @@ void WavinController::updateChannels() {
                 _channels[ch].currentTemp = 0.0f;
                 _channels[ch].batteryLevel = 0;
                 _channels[ch].floorTemp = 0.0f;
+                _channels[ch].hasFloorTemp = false;
             }
         }
         delay(20); // Small delay between channels
@@ -223,6 +251,12 @@ bool WavinController::setTargetTemp(int channelIndex, float temp) {
     if (channelIndex < 0 || channelIndex >= WAVIN_CHANNELS) return false;
     if (writeSetpoint(channelIndex, temp)) {
         _channels[channelIndex].manualTemp = temp;
+        if (_channels[channelIndex].offTemp > 0.0f) {
+            _channels[channelIndex].offTemp = 0.0f;
+            _channels[channelIndex].mode = "heat";
+            _channels[channelIndex].targetTemp = temp;
+            saveOff(channelIndex);
+        }
         // A manual setpoint change ends any active ESP32-side preset
         if (_channels[channelIndex].preset != "none") {
             _channels[channelIndex].preset = "none";
@@ -257,11 +291,14 @@ bool WavinController::restoreManualSetpoint(int channelIndex) {
     WavinChannel& c = _channels[channelIndex];
     if (c.preset == "none") return true;
     float restore = c.presetRestoreTemp;
+    // Write first: if it fails, the preset and the setpoint to restore are kept
+    if (restore > 0.0f) {
+        if (!writeSetpoint(channelIndex, restore)) return false;
+        c.manualTemp = restore;
+    }
     c.preset = "none";
     savePreset(channelIndex);
-    if (restore <= 0.0f) return true;
-    c.manualTemp = restore;
-    return writeSetpoint(channelIndex, restore);
+    return true;
 }
 
 bool WavinController::applyPreset(int channelIndex, String preset) {
@@ -297,6 +334,8 @@ void WavinController::loadPresets() {
     Preferences prefs;
     prefs.begin("wavin_presets", true);
     for (int i = 0; i < WAVIN_CHANNELS; i++) {
+        _channels[i].offTemp = prefs.getFloat(("o" + String(i)).c_str(), 0.0f);
+        _channels[i].offRestoreTemp = prefs.getFloat(("q" + String(i)).c_str(), 0.0f);
         String p = prefs.getString(("p" + String(i)).c_str(), "none");
         if (p == "eco" || p == "comfort" || p == "away") {
             _channels[i].preset = p;
@@ -312,6 +351,41 @@ void WavinController::savePreset(int channelIndex) {
     prefs.putString(("p" + String(channelIndex)).c_str(), _channels[channelIndex].preset);
     prefs.putFloat(("r" + String(channelIndex)).c_str(), _channels[channelIndex].presetRestoreTemp);
     prefs.end();
+}
+
+void WavinController::saveOff(int channelIndex) {
+    Preferences prefs;
+    prefs.begin("wavin_presets", false);
+    prefs.putFloat(("q" + String(channelIndex)).c_str(), _channels[channelIndex].offRestoreTemp);
+    prefs.putFloat(("o" + String(channelIndex)).c_str(), _channels[channelIndex].offTemp);
+    prefs.end();
+}
+
+bool WavinController::turnOff(int channelIndex) {
+    WavinChannel& c = _channels[channelIndex];
+    if (c.standbyTemp <= 0.0f || c.manualTemp <= 0.0f) return false; // Not read yet
+    if (!restoreManualSetpoint(channelIndex)) return false; // Ends an active preset
+
+    // Stored before the write. If the write is lost, the next scan sees that the setpoint
+    // does not match and turns "off" back into heat with the old setpoint intact.
+    c.offRestoreTemp = c.manualTemp;
+    c.offTemp = c.standbyTemp;
+    saveOff(channelIndex);
+    if (!writeSetpoint(channelIndex, c.standbyTemp)) return false;
+    c.mode = "off";
+    c.targetTemp = c.standbyTemp;
+    // MODE and SCHED ENA (bits 0-3) = manual, so the setpoint is what counts
+    return writeMaskedRegister(0x02, channelIndex, 0x07, 0, 0xFFF0);
+}
+
+bool WavinController::setOffRestoreTemp(int channelIndex, float temp) {
+    if (channelIndex < 0 || channelIndex >= WAVIN_CHANNELS) return false;
+    WavinChannel& c = _channels[channelIndex];
+    if (c.offTemp <= 0.0f) return setTargetTemp(channelIndex, temp);
+    c.offRestoreTemp = temp;
+    c.manualTemp = temp;
+    saveOff(channelIndex);
+    return true;
 }
 
 bool WavinController::setComfortTemp(int channelIndex, float temp) {
@@ -349,6 +423,12 @@ bool WavinController::setStandbyTemp(int channelIndex, float temp) {
     // Write to Category 0x02, Page channelIndex, Index 0x04 (Standby Temp)
     if (writeRegister(0x02, channelIndex, 0x04, rawTemp)) {
         _channels[channelIndex].standbyTemp = temp;
+        // A room that is off is held at the standby temperature by its setpoint
+        if (_channels[channelIndex].offTemp > 0.0f) {
+            _channels[channelIndex].offTemp = temp;
+            saveOff(channelIndex);
+            if (!writeSetpoint(channelIndex, temp)) return false;
+        }
         // If currently in standby ("off") mode, update targetTemp immediately for UI responsiveness
         if (_channels[channelIndex].mode == "off") {
             _channels[channelIndex].targetTemp = temp;
@@ -433,23 +513,25 @@ bool WavinController::setMode(int channelIndex, String mode) {
     // Presets are ESP32-side setpoints; never write eco/comfort mode bits to the controller
     if (mode == "eco" || mode == "comfort" || mode == "away") return applyPreset(channelIndex, mode);
 
-    uint16_t value = 0;
-    if (mode == "off") value = 1; // Permanent Standby
-    else if (mode == "heat") value = 0; // Manual
-    else return false;
+    if (mode == "off") return turnOff(channelIndex);
+    if (mode != "heat") return false;
+    uint16_t value = 0; // Manual
 
-    // Leaving a preset restores the last manual setpoint
-    restoreManualSetpoint(channelIndex);
+    // Turning on again, or leaving a preset, restores the last manual setpoint
+    if (_channels[channelIndex].offTemp > 0.0f) {
+        if (!setTargetTemp(channelIndex, _channels[channelIndex].offRestoreTemp)) return false;
+    }
+    if (!restoreManualSetpoint(channelIndex)) return false;
 
-    // Mask 0xBFF0 clears bits 0-3 and bit 14 (schedule control).
+    // Mask 0xFFF0 replaces bits 0-3 only: bits 0-2 are MODE, bit 3 is SCHED ENA.
+    // Bit 14 is FLOOR ENA (floor sensor) and must be left alone.
     // Clearing SCHED_ENA ensures the device enters a permanent (non-schedule) mode
     // and does not revert to following its weekly schedule after a few seconds.
-    if (writeMaskedRegister(0x02, channelIndex, 0x07, value, 0xBFF0)) {
+    if (writeMaskedRegister(0x02, channelIndex, 0x07, value, 0xFFF0)) {
         _channels[channelIndex].mode = mode;
         
         // Update targetTemp immediately for UI responsiveness
-        if (mode == "off") _channels[channelIndex].targetTemp = _channels[channelIndex].standbyTemp;
-        else if (mode == "heat") _channels[channelIndex].targetTemp = _channels[channelIndex].manualTemp;
+        _channels[channelIndex].targetTemp = _channels[channelIndex].manualTemp;
 
         delay(50);
         uint16_t rb[1];
@@ -469,12 +551,12 @@ bool WavinController::setMode(int channelIndex, String mode) {
     return false;
 }
 
-bool WavinController::setIntLock(int channelIndex, bool locked) {
-    uint16_t value = locked ? 0x0800 : 0x0000; // Bit 11
-    uint16_t mask = 0xF7FF; // 1111 0111 1111 1111 (Bit 11 is 0, others 1)
-    
-    if (writeMaskedRegister(0x02, channelIndex, 0x07, value, mask)) {
-        _channels[channelIndex].intLock = locked;
+bool WavinController::setLock(int channelIndex, bool locked) {
+    // Bit 10 (CTRL LOCK) blocks changes on the thermostat, bit 11 (INT LOCK) only its service
+    // menu. Together they lock the thermostat completely.
+    uint16_t value = locked ? 0x0C00 : 0x0000;
+    if (writeMaskedRegister(0x02, channelIndex, 0x07, value, 0xF3FF)) {
+        _channels[channelIndex].locked = locked;
         return true;
     }
     return false;

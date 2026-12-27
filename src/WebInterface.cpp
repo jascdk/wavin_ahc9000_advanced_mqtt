@@ -132,6 +132,17 @@ String getSystemInfoHTML() {
         html += "<tr><th>Device Name</th><td>" + info.deviceName + "</td></tr>";
         html += "<tr><th>HW Version</th><td>" + info.hwVersion + "</td></tr>";
         html += "<tr><th>SW Version</th><td>" + info.swVersion + "</td></tr>";
+        if (info.actuatorInfoValid) {
+            String cycling = "";
+            for (int i = 0; i < WAVIN_CHANNELS; i++) {
+                if (!wavin.getChannelData(i).actuatorCycling) continue;
+                if (cycling.length() > 0) cycling += ", ";
+                cycling += String(i + 1);
+            }
+            html += "<tr><th>Built-in Valve Exercise: Interval (raw)</th><td>" + String(info.actuatorInterval) + "</td></tr>";
+            html += "<tr><th>Built-in Valve Exercise: Duration (raw)</th><td>" + String(info.actuatorDuration) + "</td></tr>";
+            html += "<tr><th>Built-in Valve Exercise: Enabled Channels</th><td>" + (cycling.length() > 0 ? cycling : String("None")) + "</td></tr>";
+        }
         html += "</table>";
     }
 
@@ -395,6 +406,8 @@ void WebInterface::handleGitHubCheck() {
     
     // GitHub API requires a User-Agent header
     https.setUserAgent("ESP32-Wavin-Gateway");
+    // The JSON is parsed straight from the stream, which must not be chunked (HTTP/1.1)
+    https.useHTTP10(true);
     
     String url = "https://api.github.com/repos/" GITHUB_REPO "/releases/latest";
     
@@ -512,6 +525,11 @@ void WebInterface::handleGitHubUpdate() {
         server.send(400, "text/plain", "Missing URL");
         return;
     }
+    // Only firmware from this project's own releases may be installed this way
+    if (!url.startsWith("https://github.com/" GITHUB_REPO "/releases/download/")) {
+        server.send(400, "text/plain", "Invalid firmware URL");
+        return;
+    }
 
     otaInProgress = true;
     otaFailed = false;
@@ -559,8 +577,8 @@ void WebInterface::handleGitHubUpdate() {
     {
         WiFiClientSecure preClient;
         preClient.setInsecure();
-        preClient.setHandshakeTimeout(15000);
-        preClient.setTimeout(15000);
+        preClient.setHandshakeTimeout(15); // Seconds
+        preClient.setTimeout(15); // Seconds
 
         HTTPClient preCheck;
         preCheck.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -594,8 +612,8 @@ void WebInterface::handleGitHubUpdate() {
     // clock drift affecting cert validity, etc.), so skip validation and
     // rely on retries/CRC checks below instead of failing the whole update.
     client.setInsecure();
-    client.setHandshakeTimeout(15000);
-    client.setTimeout(15000);
+    client.setHandshakeTimeout(15); // Seconds
+    client.setTimeout(15); // Seconds
 
     // GitHub asset URLs (browser_download_url) respond with an HTTP redirect
     // (302) to a signed objects.githubusercontent.com URL. HTTPUpdate disables
@@ -618,8 +636,8 @@ void WebInterface::handleGitHubUpdate() {
         // a previous failed attempt can leave the secure client in a state
         // where the next connection silently fails otherwise.
         client.setInsecure();
-        client.setHandshakeTimeout(15000);
-        client.setTimeout(15000);
+        client.setHandshakeTimeout(15); // Seconds
+        client.setTimeout(15); // Seconds
 
         ret = httpUpdate.update(client, url);
 

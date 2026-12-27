@@ -1,7 +1,24 @@
 # Changelog
 
-## [Unreleased]
+## [2.5.2]
 
+- "Check for Updates" reads the GitHub answer as HTTP/1.0, so a chunked answer cannot break the version check, uses 15 second timeouts (they were set to 15000 seconds), and only installs firmware from this project's own releases.
+- Releases are now built and published automatically when `FIRMWARE_VERSION` in `src/AppConfig.h` is raised on `main`. The release tag always matches the version in the firmware. Pull requests are test-built.
+
+## [2.5.1]
+
+- "Off" is now implemented on the ESP32: the setpoint is held at the standby temperature and the old setpoint is restored when the room is turned on. The controller's own standby mode was dropped again within one scan. The state survives reboots; changing the setpoint on the thermostat turns the room on again.
+- Setting a temperature on a room that is off now stores it for the next time the room is turned on, instead of changing the standby temperature.
+- Added a "Master Clear Presets" button that ends Eco/Comfort/Away on the Master rooms.
+
+## [2.5.0]
+
+- Fixed `setMode()` clearing bit 14 (FLOOR ENA) in register 0x07, which turned off floor sensing. Only MODE and SCHED ENA (bits 0-3) are changed now.
+- Valve maintenance, boost and vacation now share one saved state per room (`OverrideManager`), stored in flash. Maintenance no longer ends vacation, rooms that are off keep their setpoint and stay off, overlapping boost/maintenance no longer leaves rooms at 40°C, and interrupted maintenance or boost is rolled back after a reboot. Failed writes are retried.
+- Lock now sets CTRL LOCK (bit 10) as well as INT LOCK (bit 11); the reported state follows CTRL LOCK.
+- Maintenance schedule, boost temperature and last maintenance run are now actually stored when changed over MQTT.
+- Fixed the ESP32 chip temperature being converted from Fahrenheit twice, and the floor temperature sensor never receiving a value.
+- The controller's built-in valve exercise registers are read and shown under System Information (read only).
 - Comfort / Eco / Away presets are now implemented purely on the ESP32 as setpoints. Applying a preset only writes the thermostat setpoint (register 0x02/0x00); the controller's own Eco/Comfort mode bits (register 0x07) are intentionally no longer written because the thermostats only support heat/off and the controller reverted them within one scan. The active preset is tracked per room (persisted across reboots), cleared when the setpoint no longer matches, and the previous manual setpoint is restored when leaving a preset. Added a `Master Away Temp` number entity (`set_master_away_temp`; `set_holiday_temp` is kept as an alias and now also sets this ESP32-side value). Fixed the scan log to print schedule bit 14 and removed the false "mode X -> Y" revert logging.
 - Added a `firmware_version` field (sourced from `FIRMWARE_VERSION` in `src/AppConfig.h`) to the MQTT `attributes` payloads for both room channels and the master climate entity, so consumers like Home Assistant can read the ESP gateway firmware version.
 - Made GitHub-based OTA updates more robust: `handleGitHubUpdate()` now retries failed downloads (up to 3 attempts with backoff), re-arms certificate/timeout handling on the `objects.githubusercontent.com` redirect on each attempt, and reports real success/failure status back to the web UI via a new `/ota_status` endpoint instead of silently leaving the user on "Updating...".
