@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.6.1]
+
+- "Off" is held by the setpoint alone, as in 2.5.1. Tests on a real AHC 9000 showed that the controller's own standby mode is dropped within seconds with the whole-register write as well, and repeating it only makes the thermostat switch back and forth. The attributes `native_standby` and `standby_retries` are gone.
+
 ## [2.6.0]
 
 - **Off** uses the controller's own standby mode again, now written as a whole register (0x44) instead of with the masked write (0x45). If the standby mode is dropped, it is requested again up to 3 times, and the setpoint keeps the room at the standby temperature in any case. The attributes `native_standby` and `standby_retries` show what happens.

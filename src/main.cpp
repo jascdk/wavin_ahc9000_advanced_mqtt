@@ -781,8 +781,6 @@ void publish_status() {
         doc["setpoint_correction"] = data.correction;
     }
     doc["available"] = wavin.isAvailable(i);
-    doc["native_standby"] = data.nativeStandby;
-    doc["standby_retries"] = data.standbyRetries;
     doc["target_temp"] = data.targetTemp;
     doc["comfort_temp"] = configManager.master_comfort_temp;
     doc["eco_temp"] = configManager.master_eco_temp;

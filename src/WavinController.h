@@ -31,13 +31,10 @@ struct WavinChannel {
     // ESP32-side preset ("none", "eco", "comfort", "away"); never written to the controller
     String preset = "none";
     float presetRestoreTemp = 0.0;
-    // "Off": the controller's own standby mode is used, and the setpoint is held at offTemp
-    // as well, so the room stays off even if the standby mode is dropped. 0 = not off.
+    // "Off": the setpoint is held at offTemp. The controller's own standby mode is not used,
+    // because the system drops it again within seconds however it is written. 0 = not off.
     float offTemp = 0.0;
     float offRestoreTemp = 0.0;
-    bool nativeStandby = false;        // The controller reports standby mode
-    uint8_t standbyRetries = 0;
-    unsigned long standbyWrittenMs = 0;
     bool allLost = false;              // No thermostat in the room answers
     unsigned long lastReadMs = 0;
     // External room sensor. All setpoints in this struct are what the user asked for;
