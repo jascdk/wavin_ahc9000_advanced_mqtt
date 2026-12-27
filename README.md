@@ -99,7 +99,7 @@ You can access the gateway's dashboard by visiting its IP address in a browser.
 
 *   **Dashboard**: View Uptime, WiFi Signal (RSSI), MQTT Status, and System Time.
 *   **Firmware Update**: Upload a `.bin` file to update the device over-the-air (OTA).
-*   **Check for Updates**: One-click check against GitHub releases to download and install the latest firmware.
+*   **Check for Updates**: One-click check against GitHub releases to download and install the latest firmware. A new release is published automatically when `FIRMWARE_VERSION` in `src/AppConfig.h` is raised on `main`.
 *   **Debug**: Toggle Telnet logging on/off to save resources when not debugging.
 *   **System Control**: Reboot or Factory Reset the device.
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.5.2]
+
+- "Check for Updates" reads the GitHub answer as HTTP/1.0, so a chunked answer cannot break the version check, uses 15 second timeouts (they were set to 15000 seconds), and only installs firmware from this project's own releases.
+- Releases are now built and published automatically when `FIRMWARE_VERSION` in `src/AppConfig.h` is raised on `main`. The release tag always matches the version in the firmware. Pull requests are test-built.
+
 ## [2.5.1]
 
 - "Off" is now implemented on the ESP32: the setpoint is held at the standby temperature and the old setpoint is restored when the room is turned on. The controller's own standby mode was dropped again within one scan. The state survives reboots; changing the setpoint on the thermostat turns the room on again.
