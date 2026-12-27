@@ -31,10 +31,20 @@ struct WavinChannel {
     // ESP32-side preset ("none", "eco", "comfort", "away"); never written to the controller
     String preset = "none";
     float presetRestoreTemp = 0.0;
-    // ESP32-side "off": the setpoint is held at offTemp because the system drops the
-    // controller's own standby mode again within one scan. 0 = not off.
+    // "Off": the controller's own standby mode is used, and the setpoint is held at offTemp
+    // as well, so the room stays off even if the standby mode is dropped. 0 = not off.
     float offTemp = 0.0;
     float offRestoreTemp = 0.0;
+    bool nativeStandby = false;        // The controller reports standby mode
+    uint8_t standbyRetries = 0;
+    unsigned long standbyWrittenMs = 0;
+    bool allLost = false;              // No thermostat in the room answers
+    unsigned long lastReadMs = 0;
+    // External room sensor. All setpoints in this struct are what the user asked for;
+    // the correction is only added in the value written to the controller.
+    bool externalActive = false;
+    float externalTemp = 0.0;
+    float correction = 0.0;
     bool locked = false;
     float hysteresis = 0.0;
     float currentTemp = 0.0;
@@ -84,6 +94,10 @@ public:
     void setPresetTemp(String preset, float temp);
     float getPresetTemp(String preset);
     bool setLock(int channelIndex, bool locked);
+    bool isAvailable(int channelIndex);
+    // External room sensors: rooms in the mask are controlled by the pushed temperature
+    void setExternalMask(uint16_t mask) { _extMask = mask; }
+    void setExternalTemp(int channelIndex, float temp); // NAN = sensor unavailable
     bool syncClock(uint16_t year, uint16_t month, uint16_t day, uint16_t weekday, uint16_t hour, uint16_t minute, uint16_t second);
 
 private:
@@ -96,7 +110,29 @@ private:
     bool _initialized = false;
     float _presetTemps[3] = {18.0, 22.0, 16.0}; // eco, comfort, away
 
-    bool writeSetpoint(int channelIndex, float temp);
+    // What was last written to the setpoint register, split in the user's setpoint and the
+    // correction. The previous values are kept until the write is confirmed.
+    struct Written { float base; float corr; float prevBase; float prevCorr; };
+    Written _written[WAVIN_CHANNELS] = {};
+    bool _writtenKnown[WAVIN_CHANNELS] = {};
+    float _corrWanted[WAVIN_CHANNELS] = {};
+    float _extTemp[WAVIN_CHANNELS] = {};
+    unsigned long _extSeenMs[WAVIN_CHANNELS] = {};
+    bool _extSeen[WAVIN_CHANNELS] = {};
+    bool _extValid[WAVIN_CHANNELS] = {};
+    unsigned long _corrWrittenMs[WAVIN_CHANNELS] = {};
+    bool _corrWritten[WAVIN_CHANNELS] = {};
+    uint16_t _extMask = 0;
+    bool _gotReply = false;
+    bool _gotException = false;
+
+    float clampCorrection(float temp, float corr);
+    float resolveSetpoint(int channelIndex, float raw);
+    void saveWritten();
+    void updateExternal(int channelIndex);
+    bool writeConfig(int channelIndex, uint16_t clearBits, uint16_t setBits);
+    bool transact(uint8_t* frame, uint8_t len, uint8_t fnCode, uint8_t expectedBytes, uint16_t* dest);
+    bool writeSetpoint(int channelIndex, float temp, bool exact = false);
     bool restoreManualSetpoint(int channelIndex);
     void loadPresets();
     void savePreset(int channelIndex);
@@ -111,7 +147,6 @@ private:
     bool readRegisters(uint8_t category, uint8_t page, uint8_t index, uint8_t qty, uint16_t* dest);
     bool writeRegister(uint8_t category, uint8_t page, uint8_t index, uint16_t value);
     bool writeRegisters(uint8_t category, uint8_t page, uint8_t index, uint8_t qty, uint16_t* data);
-    bool writeMaskedRegister(uint8_t category, uint8_t page, uint8_t index, uint16_t value, uint16_t mask);
 };
 
 #endif

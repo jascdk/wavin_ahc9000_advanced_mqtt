@@ -64,6 +64,7 @@ const char* html_template = R"rawliteral(
       <div class="info-row"><span class="info-label">WiFi Signal</span><span class="info-val">%RSSI% dBm</span></div>
       <div class="info-row"><span class="info-label">IP Address</span><span class="info-val">%IP%</span></div>
       <div class="info-row"><span class="info-label">MQTT Status</span><span class="info-val">%MQTT_STATUS%</span></div>
+      <div class="info-row"><span class="info-label">Login</span><span class="info-val">%LOGIN_STATUS%</span></div>
       <div class="info-row"><span class="info-label">System Time</span><span class="info-val">%TIME%</span></div>
       </div>
     </div>
@@ -102,8 +103,9 @@ const char* html_template = R"rawliteral(
     </div>
 
     <div class="card collapsed">
-      <h2 onclick="this.parentElement.classList.toggle('collapsed')">UI Settings</h2>
+      <h2 onclick="this.parentElement.classList.toggle('collapsed')">Settings</h2>
       <div class="card-content">
+        <a href="/settings" class="btn">Login &amp; External Sensors</a>
         <div class="info-row">
           <span class="info-label">Dark Mode</span>
           <form id="dark_mode_form" method="POST" action="/toggle_dark_mode" style="margin:0;">

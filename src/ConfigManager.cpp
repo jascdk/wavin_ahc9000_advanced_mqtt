@@ -14,6 +14,8 @@ ConfigManager::ConfigManager() {
     strcpy(vacation_rooms_str, "1-16");
     strcpy(maint_rooms_str, "1-16");
     strcpy(lock_rooms_str, "1-16");
+    strcpy(ext_rooms_str, ""); // External sensors must be chosen per room
+    strcpy(web_pass, "");
     strcpy(eco_rooms_str, "1-16");
     strcpy(comfort_rooms_str, "1-16");
 
@@ -58,6 +60,8 @@ void ConfigManager::begin() {
     if(preferences.isKey("vac_rooms")) preferences.getString("vac_rooms", "1-16").toCharArray(vacation_rooms_str, 64);
     if(preferences.isKey("maint_rooms")) preferences.getString("maint_rooms", "1-16").toCharArray(maint_rooms_str, 64);
     if(preferences.isKey("lock_rooms")) preferences.getString("lock_rooms", "1-16").toCharArray(lock_rooms_str, 64);
+    if(preferences.isKey("ext_rooms")) preferences.getString("ext_rooms", "").toCharArray(ext_rooms_str, 64);
+    if(preferences.isKey("web_pass")) preferences.getString("web_pass", "").toCharArray(web_pass, 33);
     if(preferences.isKey("eco_rooms")) preferences.getString("eco_rooms", "1-16").toCharArray(eco_rooms_str, 64);
     if(preferences.isKey("comf_rooms")) preferences.getString("comf_rooms", "1-16").toCharArray(comfort_rooms_str, 64);
 
@@ -123,6 +127,8 @@ void ConfigManager::save() {
     preferences.putString("vac_rooms", vacation_rooms_str);
     preferences.putString("maint_rooms", maint_rooms_str);
     preferences.putString("lock_rooms", lock_rooms_str);
+    preferences.putString("ext_rooms", ext_rooms_str);
+    preferences.putString("web_pass", web_pass);
     preferences.putString("eco_rooms", eco_rooms_str);
     preferences.putString("comf_rooms", comfort_rooms_str);
 
@@ -177,6 +183,7 @@ void ConfigManager::updateMasks() {
     vacation_mask = parseMask(String(vacation_rooms_str));
     maint_mask = parseMask(String(maint_rooms_str));
     lock_mask = parseMask(String(lock_rooms_str));
+    ext_mask = parseMask(String(ext_rooms_str));
     eco_mask = parseMask(String(eco_rooms_str));
     comfort_mask = parseMask(String(comfort_rooms_str));
 }

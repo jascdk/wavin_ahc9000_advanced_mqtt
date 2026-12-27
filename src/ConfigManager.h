@@ -27,6 +27,7 @@ public:
     char timezone[64];
     char room_names[WAVIN_CHANNELS][32];
     bool enable_telnet;
+    char web_pass[33];          // Web interface login (user "admin"). Empty = no login
     bool enable_dark_mode;
 
     // Room Masks (Strings)
@@ -35,6 +36,7 @@ public:
     char vacation_rooms_str[64];
     char maint_rooms_str[64];
     char lock_rooms_str[64];
+    char ext_rooms_str[64];
     char eco_rooms_str[64];
     char comfort_rooms_str[64];
 
@@ -44,6 +46,7 @@ public:
     uint16_t vacation_mask;
     uint16_t maint_mask;
     uint16_t lock_mask;
+    uint16_t ext_mask;
     uint16_t eco_mask;
     uint16_t comfort_mask;
 

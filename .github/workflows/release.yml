@@ -94,6 +94,13 @@ jobs:
           echo "Final release assets:"
           ls -la release-assets
 
+      - name: Keep test build from pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-test-${{ steps.version.outputs.tag }}
+          path: release-assets/*
+
       - name: Create GitHub Release and upload assets
         if: steps.version.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2

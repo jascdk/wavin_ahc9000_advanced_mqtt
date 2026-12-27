@@ -100,6 +100,7 @@ You can access the gateway's dashboard by visiting its IP address in a browser.
 *   **Dashboard**: View Uptime, WiFi Signal (RSSI), MQTT Status, and System Time.
 *   **Firmware Update**: Upload a `.bin` file to update the device over-the-air (OTA).
 *   **Check for Updates**: One-click check against GitHub releases to download and install the latest firmware. A new release is published automatically when `FIRMWARE_VERSION` in `src/AppConfig.h` is raised on `main`.
+*   **Settings**: Turn on login (user name `admin`) and choose rooms with external sensors. The connection is not encrypted, so use a password that you do not use elsewhere.
 *   **Debug**: Toggle Telnet logging on/off to save resources when not debugging.
 *   **System Control**: Reboot or Factory Reset the device.
 
@@ -134,7 +135,32 @@ The **Master Climate** entity allows you to control multiple rooms at once.
 *   The **Master Clear Presets** button ends the preset on all Master rooms. Rooms that are off stay off, and vacation keeps running.
 
 ### ⏻ Turning a room off
-*   "Off" holds the room at the standby temperature (`Master Standby Temp`) and remembers the setpoint for when it is turned on again. Changing the setpoint on the wall thermostat turns the room on.
+*   "Off" uses the controller's standby mode and holds the room at the standby temperature (`Master Standby Temp`). The setpoint is remembered for when it is turned on again. Changing the setpoint on the wall thermostat turns the room on.
+*   If the controller drops the standby mode, the gateway asks for it again up to 3 times. The room stays off either way. See the attributes `native_standby` and `standby_retries`.
+
+### 🌡️ External room sensors
+*   Choose the rooms under **Settings** in the web interface, e.g. `2, 5-7`. Each room gets an **External Temp** number entity in Home Assistant. No rooms are chosen by default.
+*   Send the temperature with an automation, at least every 30 minutes:
+
+```yaml
+triggers:
+  - trigger: time_pattern
+    minutes: "/5"
+conditions:
+  - condition: numeric_state
+    entity_id: sensor.my_room_temperature
+    above: 1
+    below: 44
+actions:
+  - action: number.set_value
+    target:
+      entity_id: number.wavin_my_room_external_temp
+    data:
+      value: "{{ states('sensor.my_room_temperature') | float | round(1) }}"
+```
+
+*   The controller still regulates. The gateway moves the setpoint it writes by the difference between the wall thermostat and the sensor (at most 3 °C), so the wall thermostat may show another setpoint than Home Assistant.
+*   The correction is written at most once per hour, because setpoints are kept in the controller's memory. After 30 minutes without a value the room follows the wall thermostat again.
 
 ### ✈️ Vacation Mode
 *   **How to use**: Select the **"Away"** preset on the **Master Climate** entity in Home Assistant.
