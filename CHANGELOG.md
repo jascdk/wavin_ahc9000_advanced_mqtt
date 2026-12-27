@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.7.1]
+
+- State messages are only sent when something has changed, instead of about nine per room on every scan. All values are still sent every 10 minutes, after a reconnect and when Home Assistant starts. Small changes in signal strength (under 5 dB) and current (under 3 mA per room) are ignored. This also saves many rows in the Home Assistant database. `esp_time` in the Master attributes is the time of the last message.
+
 ## [2.7.0]
 
 - Each room is now its own device in Home Assistant with thermostat, battery, valve and lock, connected through the gateway device. Entity IDs, unique IDs and history are kept, but display names get shorter ("Living Room" instead of "Wavin AHC 9000 Gateway Living Room"). Room devices start without an area. Older Home Assistant versions may need a reload of the MQTT integration before the entities move.
