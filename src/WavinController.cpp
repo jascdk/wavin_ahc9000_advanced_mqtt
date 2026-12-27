@@ -115,17 +115,6 @@ void WavinController::updateChannels() {
                 if (_channels[ch].offTemp > 0.0f) {
                     _channels[ch].mode = "off";
                     _channels[ch].targetTemp = scannedSetpoint;
-                    // Ask for standby mode again if it was dropped, but do not fight forever:
-                    // the setpoint keeps the room off anyway.
-                    unsigned long sinceWrite = millis() - _channels[ch].standbyWrittenMs;
-                    if (modeBits == 1) {
-                        if (sinceWrite > 10 * STANDBY_RETRY_INTERVAL) _channels[ch].standbyRetries = 0;
-                    } else if (_channels[ch].standbyRetries < STANDBY_MAX_RETRIES && sinceWrite >= STANDBY_RETRY_INTERVAL) {
-                        _channels[ch].standbyRetries++;
-                        _channels[ch].standbyWrittenMs = millis();
-                        TelnetStream.printf("CH%d standby mode was dropped, retry %d\n", ch + 1, _channels[ch].standbyRetries);
-                        writeConfig(ch, 0x000F, 0x0001);
-                    }
                 } else if (modeBits == 1) {
                     _channels[ch].mode = "off";
                     _channels[ch].targetTemp = _channels[ch].standbyTemp;
@@ -151,7 +140,6 @@ void WavinController::updateChannels() {
                         (buffer[7] >> 15) & 1, (buffer[7] >> 14) & 1, _channels[ch].actuatorCycling);
                 }
                 _channels[ch].rawConfig = buffer[7];
-                _channels[ch].nativeStandby = (modeBits == 1);
                 
                 // Update manualTemp only if in Heat mode, or if not initialized
                 // This prevents overwriting manualTemp if the controller mirrors active setpoint to Reg 0 in other modes
@@ -497,11 +485,8 @@ bool WavinController::turnOff(int channelIndex) {
     if (!writeSetpoint(channelIndex, c.standbyTemp, true)) return false;
     c.mode = "off";
     c.targetTemp = c.standbyTemp;
-    // Permanent standby. If this fails, the setpoint keeps the room off and the scan retries.
-    c.standbyRetries = 0;
-    c.standbyWrittenMs = millis();
-    writeConfig(channelIndex, 0x000F, 0x0001);
-    return true;
+    // MODE and SCHED ENA (bits 0-3) = manual, so the setpoint is what counts
+    return writeConfig(channelIndex, 0x000F, 0);
 }
 
 bool WavinController::setOffRestoreTemp(int channelIndex, float temp) {
@@ -862,7 +847,6 @@ bool WavinController::transact(uint8_t* frame, uint8_t len, uint8_t fnCode, uint
 }
 
 // Changes selected bits of the configuration register (0x07) by writing the whole register.
-// Mode changes made with the masked write command (0x45) were dropped again within one scan.
 bool WavinController::writeConfig(int channelIndex, uint16_t clearBits, uint16_t setBits) {
     uint16_t current;
     if (!readRegisters(0x02, channelIndex, 0x07, 1, &current)) return false;

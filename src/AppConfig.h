@@ -2,7 +2,7 @@
 #define APPCONFIG_H
 
 #include <Arduino.h>
-#define FIRMWARE_VERSION "2.6.0"
+#define FIRMWARE_VERSION "2.6.1"
 
 // Board Specific Configuration
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(ESP32C3)
@@ -36,10 +36,6 @@
 #define EXT_SENSOR_TIMEOUT 1800000UL   // Back to the wall thermostat after 30 minutes without a value
 #define EXT_WRITE_INTERVAL 3600000UL   // At most one correction per hour, to spare the controller's memory
 #define EXT_MAX_CORRECTION 3.0f        // Degrees C
-
-// "Off": how often the controller's own standby mode is requested again if it is dropped
-#define STANDBY_RETRY_INTERVAL 60000UL
-#define STANDBY_MAX_RETRIES 3
 
 // ESP32 Chip Temperature Monitoring
 #define CHIP_TEMP_CHECK_INTERVAL 60000  // Check every 60 seconds (milliseconds)

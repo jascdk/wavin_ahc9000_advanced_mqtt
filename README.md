@@ -135,8 +135,8 @@ The **Master Climate** entity allows you to control multiple rooms at once.
 *   The **Master Clear Presets** button ends the preset on all Master rooms. Rooms that are off stay off, and vacation keeps running.
 
 ### ⏻ Turning a room off
-*   "Off" uses the controller's standby mode and holds the room at the standby temperature (`Master Standby Temp`). The setpoint is remembered for when it is turned on again. Changing the setpoint on the wall thermostat turns the room on.
-*   If the controller drops the standby mode, the gateway asks for it again up to 3 times. The room stays off either way. See the attributes `native_standby` and `standby_retries`.
+*   "Off" holds the room at the standby temperature (`Master Standby Temp`), which the wall thermostat shows as its setpoint. The old setpoint is remembered for when it is turned on again. Changing the setpoint on the wall thermostat turns the room on.
+*   The controller's own standby mode is not used, because the system drops it again within seconds.
 
 ### 🌡️ External room sensors
 *   Choose the rooms under **Settings** in the web interface, e.g. `2, 5-7`. Each room gets an **External Temp** number entity in Home Assistant. No rooms are chosen by default.
