@@ -10,6 +10,7 @@
 #include <Preferences.h>
 #include <TelnetStream.h>
 #include <time.h>
+#include <esp_task_wdt.h>
 #include "WavinController.h"
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -74,6 +75,10 @@ void publish_discovery();
 void publish_status();
 void publish_telemetry();
 void publish_firmware();
+void publish_gateway();
+void check_wifi();
+void restart_gateway();
+static bool restart_requested = false;
 static unsigned long settle_start = 0; // All states are sent on every scan for STATE_SETTLE_TIME after this
 void check_maintenance();
 void start_maintenance();
@@ -183,6 +188,7 @@ void setup() {
   // OTA Setup
   ArduinoOTA.setHostname("WavinGateway");
   if (strlen(configManager.web_pass) > 0) ArduinoOTA.setPassword(configManager.web_pass);
+  ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });
   ArduinoOTA.begin();
 
   updater.onChange = publish_firmware;
@@ -192,10 +198,17 @@ void setup() {
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
   setenv("TZ", configManager.timezone, 1);
   tzset();
+
+  // Restart by itself if the main loop stops. Interrupted boost and maintenance are rolled back at start.
+  esp_task_wdt_init(WATCHDOG_TIMEOUT, true);
+  esp_task_wdt_add(NULL);
 }
 
 // --- Main Loop ---
 void loop() {
+  esp_task_wdt_reset();
+  if (restart_requested) restart_gateway();
+  check_wifi();
   ArduinoOTA.handle();
   webInterface.handleClient();
   
@@ -424,6 +437,10 @@ void setup_wifi() {
   ledTicker.attach(0.5, toggleLed); // Medium blink (2Hz) while trying to connect
   #endif
 
+  // After a power cut the router may start slower than the gateway. Without a limit the
+  // gateway would stay in setup mode until somebody restarted it.
+  if (strlen(configManager.mqtt_server) > 0) wm.setConfigPortalTimeout(SETUP_PORTAL_TIMEOUT);
+
   if (!wm.autoConnect("WavinGateway_Setup")) {
     // Serial.println("Failed to connect and hit timeout");
     ESP.restart();
@@ -513,6 +530,7 @@ void reconnect_mqtt() {
     mqtt.subscribe((baseTopic + "set_hysteresis").c_str());
     mqtt.subscribe((baseTopic + "set_defaults").c_str());
     mqtt.subscribe((baseTopic + "clear_presets").c_str());
+    mqtt.subscribe((baseTopic + "restart").c_str());
     mqtt.subscribe((baseTopic + "check_update").c_str());
     mqtt.subscribe((baseTopic + "install_update").c_str());
     
@@ -558,6 +576,12 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
   
   String channelStr = strTopic.substring(secondSlash + 1, thirdSlash);
   String command = strTopic.substring(thirdSlash + 1);
+
+  // Ignored right after start, so a stored message cannot keep restarting the gateway
+  if (channelStr == "master" && command == "restart") {
+      if (message == "PRESS" && millis() > 60000UL) restart_requested = true;
+      return;
+  }
 
   // Firmware (done from the main loop, as it takes a while)
   if (channelStr == "master" && command == "check_update") {
@@ -805,6 +829,67 @@ void publish_firmware() {
   if (info.address != 0) publish_state((base + "/controller_firmware").c_str(), info.swVersion.c_str());
 }
 
+static const char* restart_reason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "Power on";
+    case ESP_RST_EXT: return "Reset button";
+    case ESP_RST_SW: return "Normal restart";
+    case ESP_RST_PANIC: return "Program error";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "Watchdog";
+    case ESP_RST_BROWNOUT: return "Low voltage";
+    default: return "Unknown";
+  }
+}
+
+// The state of the gateway itself
+void publish_gateway() {
+  String base = "wavin/" + WiFi.macAddress() + "/master";
+  publish_state((base + "/restart_reason").c_str(), restart_reason());
+
+  static int shownSignal;
+  int signal = WiFi.RSSI();
+  if (signal < 0) publish_state((base + "/wifi_signal").c_str(), String(steady(shownSignal, signal, 5)).c_str());
+
+  // Worked out once, when the clock is known, so it does not move around
+  static time_t started = 0;
+  time_t now = time(nullptr);
+  if (started == 0 && now > 1600000000) started = now - (time_t)(esp_timer_get_time() / 1000000);
+  if (started != 0) {
+      struct tm t;
+      gmtime_r(&started, &t);
+      char buf[32];
+      strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S+00:00", &t);
+      publish_state((base + "/last_restart").c_str(), buf);
+  }
+}
+
+void restart_gateway() {
+  TelnetStream.println("Restarting...");
+  if (mqtt.connected()) {
+      mqtt.publish(("wavin/" + WiFi.macAddress() + "/LWT").c_str(), "Offline", true);
+      mqtt.disconnect();
+  }
+  delay(500);
+  ESP.restart();
+}
+
+void check_wifi() {
+  static unsigned long lost_since = 0, last_retry = 0;
+  static bool lost = false;
+  if (WiFi.status() == WL_CONNECTED) { lost = false; return; }
+  if (!lost) { lost = true; lost_since = last_retry = millis(); return; }
+
+  // Boost and maintenance are timed here and would be cut short by a restart
+  bool busy = overrides.active(OVR_BOOST) || overrides.active(OVR_MAINTENANCE);
+  if (!busy && millis() - lost_since >= WIFI_RESTART_TIME) restart_gateway();
+  if (millis() - last_retry >= WIFI_RETRY_INTERVAL) {
+      last_retry = millis();
+      WiFi.reconnect();
+  }
+}
+
 void publish_status() {
   if (!mqtt.connected()) return;
   // Send everything now and then, and while Home Assistant is setting up its entities
@@ -812,6 +897,7 @@ void publish_status() {
   publish_everything = settling || millis() - last_full_publish >= STATE_REFRESH_INTERVAL;
   if (publish_everything) last_full_publish = millis();
   publish_firmware();
+  publish_gateway();
 
   String mac = WiFi.macAddress();
   WavinDeviceInfo info = wavin.getDeviceInfo();
@@ -1872,6 +1958,74 @@ void publish_discovery() {
       jsonOutput = "";
       serializeJson(doc, jsonOutput);
       mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_update_status/config").c_str(), jsonOutput.c_str(), true);
+
+      // 22. Restart Gateway
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Restart Gateway";
+      doc["default_entity_id"] = "button." + createObjectId("Restart Gateway");
+      doc["uniq_id"] = device_id + "_restart";
+      doc["avty_t"] = lwt_topic;
+      doc["pl_avail"] = "Online";
+      doc["pl_not_avail"] = "Offline";
+      doc["dev_cla"] = "restart";
+      doc["cmd_t"] = base_topic + "/restart";
+      doc["ent_cat"] = "config";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/button/" + device_id + "_restart/config").c_str(), jsonOutput.c_str(), true);
+
+      // 23. Last Restart
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Last Restart";
+      doc["default_entity_id"] = "sensor." + createObjectId("Last Restart");
+      doc["uniq_id"] = device_id + "_last_restart";
+      doc["dev_cla"] = "timestamp";
+      doc["stat_t"] = base_topic + "/last_restart";
+      doc["ent_cat"] = "diagnostic";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_last_restart/config").c_str(), jsonOutput.c_str(), true);
+
+      // 24. Restart Reason
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Restart Reason";
+      doc["default_entity_id"] = "sensor." + createObjectId("Restart Reason");
+      doc["uniq_id"] = device_id + "_restart_reason";
+      doc["ic"] = "mdi:restart-alert";
+      doc["stat_t"] = base_topic + "/restart_reason";
+      doc["ent_cat"] = "diagnostic";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_restart_reason/config").c_str(), jsonOutput.c_str(), true);
+
+      // 25. WiFi Signal
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "WiFi Signal";
+      doc["default_entity_id"] = "sensor." + createObjectId("WiFi Signal");
+      doc["uniq_id"] = device_id + "_wifi_signal";
+      doc["avty_t"] = lwt_topic;
+      doc["pl_avail"] = "Online";
+      doc["pl_not_avail"] = "Offline";
+      doc["dev_cla"] = "signal_strength";
+      doc["stat_cla"] = "measurement";
+      doc["unit_of_meas"] = "dBm";
+      doc["stat_t"] = base_topic + "/wifi_signal";
+      doc["ent_cat"] = "diagnostic";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_wifi_signal/config").c_str(), jsonOutput.c_str(), true);
   } // End of master entity scope
 }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.9.0]
+
+- **Automatic restart**: the gateway restarts by itself if its program stops for 2 minutes, or after 30 minutes without WiFi (it first tries to reconnect every minute). Interrupted boost or maintenance is rolled back at start, as before.
+- **Fixed**: a gateway that started before the router, e.g. after a power cut, stayed in setup mode until it was restarted by hand. It now tries the known WiFi again after 3 minutes.
+- New entities: "Restart Gateway" button and "Last Restart", "Restart Reason" and "WiFi Signal" sensors.
+
 ## [2.8.0]
 
 - **Firmware updates from Home Assistant**: a "Firmware" update entity shows the installed and the latest version and installs a new release with progress. A "Check for Updates" button asks GitHub right away; otherwise the gateway asks 2 minutes after start and then once a day. Nothing is installed unless you ask for it.

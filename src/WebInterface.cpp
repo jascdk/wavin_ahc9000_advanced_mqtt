@@ -3,6 +3,7 @@
 #include "html_data.h"
 #include <ArduinoJson.h>
 #include <Update.h>
+#include <esp_task_wdt.h>
 #include "UpdateManager.h"
 #include <TelnetStream.h>
 
@@ -431,6 +432,7 @@ void WebInterface::handleUpdate() {
 
 void WebInterface::handleUpdateUpload() {
   HTTPUpload& upload = server.upload();
+  esp_task_wdt_reset(); // The whole upload is one pass through the main loop
   if (upload.status == UPLOAD_FILE_START) {
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
       Update.printError(Serial);

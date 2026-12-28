@@ -2,7 +2,7 @@
 #define APPCONFIG_H
 
 #include <Arduino.h>
-#define FIRMWARE_VERSION "2.8.0"
+#define FIRMWARE_VERSION "2.9.0"
 
 // Board Specific Configuration
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(ESP32C3)
@@ -41,6 +41,12 @@
 #define EXT_SENSOR_TIMEOUT 1800000UL   // Back to the wall thermostat after 30 minutes without a value
 #define EXT_WRITE_INTERVAL 3600000UL   // At most one correction per hour, to spare the controller's memory
 #define EXT_MAX_CORRECTION 3.0f        // Degrees C
+
+// Automatic restart
+#define WATCHDOG_TIMEOUT 120               // Seconds without a pass through the main loop. The longest normal pause is a slow connection to GitHub
+#define WIFI_RETRY_INTERVAL 60000UL        // Ask for a new WiFi connection every minute while it is lost
+#define WIFI_RESTART_TIME 1800000UL        // Restart after 30 minutes without WiFi
+#define SETUP_PORTAL_TIMEOUT 180           // Seconds. When already set up, try the known WiFi again after this
 
 // ESP32 Chip Temperature Monitoring
 #define CHIP_TEMP_CHECK_INTERVAL 60000  // Check every 60 seconds (milliseconds)

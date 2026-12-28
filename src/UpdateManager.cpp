@@ -6,6 +6,7 @@
 #include <TelnetStream.h>
 #include <WiFiClientSecure.h>
 #include <time.h>
+#include <esp_task_wdt.h>
 
 // Strip a leading 'v'/'V' (e.g. "v2.3.0" -> "2.3.0").
 String normalizeVersion(const String& version) {
@@ -159,6 +160,7 @@ bool UpdateManager::install(const String& url) {
     setStatus("Installing");
     changed();
 
+    esp_task_wdt_reset();
     TelnetStream.printf("GitHub OTA: starting download from %s\n", url.c_str());
 
     // --- Pre-validate the asset URL before attempting the real download ---
@@ -214,6 +216,7 @@ bool UpdateManager::install(const String& url) {
     httpUpdate.rebootOnUpdate(true);
 
     httpUpdate.onProgress([this](int done, int total) {
+        esp_task_wdt_reset();
         int percentage = total > 0 ? (int)((int64_t)done * 100 / total) / 10 * 10 : -1;
         if (percentage == _percentage) return;
         _percentage = percentage;
@@ -228,6 +231,7 @@ bool UpdateManager::install(const String& url) {
     t_httpUpdate_return ret = HTTP_UPDATE_FAILED;
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
         TelnetStream.printf("GitHub OTA: attempt %d/%d\n", attempt, maxAttempts);
+        esp_task_wdt_reset();
 
         // Re-arm certificate handling and connect timeout for every attempt -
         // a previous failed attempt can leave the secure client in a state
