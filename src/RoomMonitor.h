@@ -13,7 +13,7 @@ struct RoomReading {
     bool override = false;   // Boost or valve maintenance is running, so the target is not a real wish
 };
 
-enum RoomProblem { ROOM_OK = 0, ROOM_NO_CONTACT, ROOM_NO_CURRENT, ROOM_NOT_WARMING };
+enum RoomProblem { ROOM_OK = 0, ROOM_NO_CONTACT, ROOM_HIGH_TARGET, ROOM_NO_CURRENT, ROOM_NOT_WARMING };
 
 // Finds rooms where the heating does not work. Floor heating is slow and valves are normally
 // open for days in cold weather, so the limits are meant to be exceeded only by real faults.
@@ -30,8 +30,8 @@ private:
 
     struct Room {
         RoomProblem problem = ROOM_OK;
-        bool silent = false, open = false, noCurrent = false, notWarming = false;
-        unsigned long silentSince = 0, noCurrentSince = 0, lastSample = 0;
+        bool silent = false, open = false, high = false, noCurrent = false, notWarming = false;
+        unsigned long silentSince = 0, highSince = 0, noCurrentSince = 0, lastSample = 0;
         int samples = 0;             // Hourly temperatures since the valve opened
         float history[HOURS] = {};   // Ring buffer
         float reportedAt = 0.0;      // Temperature when the room was reported as not warming

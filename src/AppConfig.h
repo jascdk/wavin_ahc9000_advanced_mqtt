@@ -44,6 +44,8 @@
 
 // Room problems. The limits come from a month of data from a house with 11 rooms.
 #define PROBLEM_NO_CONTACT_TIME 900000UL   // 15 minutes without an answer
+#define PROBLEM_HIGH_TARGET 30.0f          // Degrees C. No normal room is set this high
+#define PROBLEM_HIGH_TARGET_TIME 900000UL  // For 15 minutes, not counting boost and valve maintenance
 #define PROBLEM_NO_CURRENT_TIME 900000UL   // 15 minutes with an open valve that draws no current
 #define PROBLEM_MIN_CURRENT 4.0f           // mA. An open valve normally draws 9 mA or more
 #define PROBLEM_MIN_MISSING 2.5f           // Degrees C below the target after a day with an open valve

@@ -91,7 +91,7 @@ Go to **Settings > Devices & Services > MQTT**. You will see a new device: **Wav
 Inside, you will find:
 *   **Climate Entities**: One for each active room.
 *   **Sensors**: Battery levels, Valve status (Open/Closed), and Total System Current.
-*   **Room problems**: A "Problem" sensor for each room, which turns on if the thermostat is lost, the valve actuator draws no current, or the room does not get warmer although the valve has been open for a day. The attribute `reason` tells which one. A valve that is stuck mechanically still draws current, so it is only found by the temperature.
+*   **Room problems**: A "Problem" sensor for each room, which turns on if the thermostat is lost, the target is left at 30 °C or more, the valve actuator draws no current, or the room does not get warmer although the valve has been open for a day. The attribute `reason` tells which one. A valve that is stuck mechanically still draws current, so it is only found by the temperature.
 *   **Gateway**: Restart button, last restart and its reason, and WiFi signal. The gateway restarts by itself if it stops or loses WiFi for a long time.
 *   **Firmware**: Versions of the gateway and the AHC 9000, a "Check for Updates" button and an update entity that installs new releases from GitHub. The gateway looks for a new release once a day, but only installs it when you press Install.
 *   **Master Control**: A dedicated "Master Climate" entity and configuration controls for global settings.

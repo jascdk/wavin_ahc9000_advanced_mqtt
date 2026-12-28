@@ -6,6 +6,7 @@ static const char* NVS_NAMESPACE = "wavin_ovr";
 static const char* PRESETS[] = {"none", "eco", "comfort", "away"};
 static const float MIN_SETPOINT = 5.0f;
 static const float MAX_SETPOINT = 40.0f;
+static const uint8_t CONFIRM_SCANS = 6; // About a minute
 
 static uint8_t presetIndex(const String& preset) {
     for (uint8_t i = 1; i < 4; i++) if (preset == PRESETS[i]) return i;
@@ -49,7 +50,7 @@ void OverrideManager::save() {
 bool OverrideManager::capture(int ch) {
     WavinChannel d = _wavin.getChannelData(ch);
     if (!d.hasThermostat || !d.dataValid) return false;
-    if (isHeld(ch)) return true; // Keep the original values
+    if (isHeld(ch)) return true; // Keep the original values, also while they are being confirmed
     // manualTemp is the user's own setpoint, also while the room is off or in a preset
     if (!validSetpoint(d.manualTemp)) return false;
     _base[ch].setpoint = d.manualTemp;
@@ -82,6 +83,9 @@ bool OverrideManager::apply(int ch) {
         _pending |= bit;
         return false;
     }
+    bool overridden = ((_rooms[0] | _rooms[1] | _rooms[2]) & bit) != 0;
+    // After a reboot the temporary setpoint is only known from the controller
+    if (!overridden && _overridden[ch] == 0.0f) _overridden[ch] = _wavin.getChannelData(ch).targetTemp;
     bool ok = writeRoom(ch);
     delay(50);
     if (!ok) {
@@ -90,13 +94,43 @@ bool OverrideManager::apply(int ch) {
         return false;
     }
     _pending &= ~bit;
-    if (!((_rooms[0] | _rooms[1] | _rooms[2]) & bit)) _held &= ~bit;
+    if (overridden) {
+        _verify &= ~bit;
+        _overridden[ch] = _wavin.getChannelData(ch).targetTemp;
+    } else {
+        _verify |= bit;
+        _confirmed[ch] = 0;
+        _expected[ch] = _wavin.getChannelData(ch).targetTemp;
+    }
     return true;
 }
 
+// The room's own setpoint has been written back, and a scan has read what the controller uses now
+void OverrideManager::verify(int ch) {
+    if (!_wavin.isAvailable(ch)) return;
+    float setpoint = _wavin.getChannelData(ch).targetTemp;
+    if (fabsf(setpoint - _expected[ch]) < 0.06f) {
+        if (++_confirmed[ch] >= CONFIRM_SCANS) finish(ch);
+    } else if (_overridden[ch] > 0.0f && fabsf(setpoint - _overridden[ch]) < 0.06f) {
+        TelnetStream.printf("CH%d is back at %.1f, writing %.1f again\n", ch + 1, setpoint, _expected[ch]);
+        _verify &= ~(1 << ch);
+        _pending |= (1 << ch);
+    } else {
+        finish(ch); // Changed on the wall thermostat
+    }
+}
+
+void OverrideManager::finish(int ch) {
+    _verify &= ~(1 << ch);
+    _held &= ~(1 << ch);
+}
+
 void OverrideManager::service() {
-    if (_pending == 0) return;
+    if (_pending == 0 && _verify == 0) return;
     uint16_t heldBefore = _held;
+    for (int i = 0; i < WAVIN_CHANNELS; i++) {
+        if ((_verify >> i) & 1) verify(i);
+    }
     int failures = 0;
     int first = _nextRetry;
     // Rotate the start point and cap the failures, so a dead bus cannot block the main loop for long
@@ -162,6 +196,7 @@ void OverrideManager::userSetTemp(int ch, float temp) {
         TelnetStream.printf("CH%d ignored invalid temperature %.1f\n", ch + 1, temp);
         return;
     }
+    if ((_verify >> ch) & 1) finish(ch);
     if (isHeld(ch)) {
         _base[ch].setpoint = temp;
         _base[ch].off = 0;
@@ -175,6 +210,7 @@ void OverrideManager::userSetTemp(int ch, float temp) {
 }
 
 void OverrideManager::userSetMode(int ch, const String& mode) {
+    if ((_verify >> ch) & 1) finish(ch);
     if (!isHeld(ch)) {
         _wavin.setMode(ch, mode);
         return;
@@ -187,6 +223,7 @@ void OverrideManager::userSetMode(int ch, const String& mode) {
 
 void OverrideManager::userSetPreset(int ch, const String& preset) {
     if (preset != "none" && presetIndex(preset) == 0) return;
+    if ((_verify >> ch) & 1) finish(ch);
     if (!isHeld(ch)) {
         _wavin.applyPreset(ch, preset);
         return;
@@ -197,6 +234,7 @@ void OverrideManager::userSetPreset(int ch, const String& preset) {
 }
 
 void OverrideManager::clearPreset(int ch) {
+    if ((_verify >> ch) & 1) finish(ch);
     if (isHeld(ch)) {
         if (_base[ch].preset == 0) return;
         _base[ch].preset = 0;

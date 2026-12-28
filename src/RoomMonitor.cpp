@@ -15,7 +15,15 @@ void RoomMonitor::update(int channel, const RoomReading& r, unsigned long now) {
         return;
     }
 
-    // 2. The valve should be open, but draws no current: defective or disconnected actuator
+    // 2. The target is far above normal, e.g. left behind after valve maintenance
+    if (r.target < PROBLEM_HIGH_TARGET || r.override) {
+        room.high = false;
+    } else if (!room.high) {
+        room.high = true;
+        room.highSince = now;
+    }
+
+    // 3. The valve should be open, but draws no current: defective or disconnected actuator
     if (r.currentMa >= PROBLEM_MIN_CURRENT) _currentSeen = true;
     if (r.valveOpen && r.currentMa < PROBLEM_MIN_CURRENT) {
         if (!room.noCurrent) { room.noCurrent = true; room.noCurrentSince = now; }
@@ -23,7 +31,7 @@ void RoomMonitor::update(int channel, const RoomReading& r, unsigned long now) {
         room.noCurrent = false;
     }
 
-    // 3. The valve has been open for a day, but the room is cold and has not become warmer
+    // 4. The valve has been open for a day, but the room is cold and has not become warmer
     if (!r.valveOpen) {
         room.open = false;
         room.notWarming = false;
@@ -48,7 +56,8 @@ void RoomMonitor::update(int channel, const RoomReading& r, unsigned long now) {
         room.notWarming = false;
     }
 
-    if (room.noCurrent && _currentSeen && now - room.noCurrentSince >= PROBLEM_NO_CURRENT_TIME) room.problem = ROOM_NO_CURRENT;
+    if (room.high && now - room.highSince >= PROBLEM_HIGH_TARGET_TIME) room.problem = ROOM_HIGH_TARGET;
+    else if (room.noCurrent && _currentSeen && now - room.noCurrentSince >= PROBLEM_NO_CURRENT_TIME) room.problem = ROOM_NO_CURRENT;
     else if (room.notWarming) room.problem = ROOM_NOT_WARMING;
     else room.problem = ROOM_OK;
 }
@@ -56,6 +65,7 @@ void RoomMonitor::update(int channel, const RoomReading& r, unsigned long now) {
 const char* RoomMonitor::describe(RoomProblem problem) {
     switch (problem) {
         case ROOM_NO_CONTACT: return "No contact with the thermostat";
+        case ROOM_HIGH_TARGET: return "The target temperature is unusually high";
         case ROOM_NO_CURRENT: return "The valve draws no current";
         case ROOM_NOT_WARMING: return "The room does not get warmer";
         default: return "None";

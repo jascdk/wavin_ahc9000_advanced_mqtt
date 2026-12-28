@@ -15,7 +15,8 @@ enum OverrideKind { OVR_MAINTENANCE = 0, OVR_BOOST = 1, OVR_VACATION = 2, OVR_CO
 //
 // State is stored in flash before the controller is touched. After a reboot vacation
 // continues, while maintenance and boost (whose timers are lost) end and are rolled back.
-// Failed Modbus writes are retried after each scan.
+// Failed Modbus writes are retried after each scan. A room is only let go when several scans
+// have shown that the controller really uses the user's setpoint again.
 class OverrideManager {
 public:
     OverrideManager(WavinController& wavin) : _wavin(wavin) {}
@@ -52,12 +53,18 @@ private:
     uint16_t _held = 0;    // Rooms with a captured baseline
     uint16_t _pending = 0; // Rooms whose last write failed
     int _nextRetry = 0;
+    uint16_t _verify = 0;                     // Rooms written back, waiting for the scans to confirm it
+    float _expected[WAVIN_CHANNELS] = {};     // The setpoint that was written back
+    float _overridden[WAVIN_CHANNELS] = {};   // The temporary setpoint before that
+    uint8_t _confirmed[WAVIN_CHANNELS] = {};  // Scans that showed the expected setpoint
 
     bool isHeld(int ch) const { return (_held >> ch) & 1; }
     bool capture(int ch);
     bool apply(int ch);
     bool writeRoom(int ch);
     void release(int ch);
+    void verify(int ch);
+    void finish(int ch);
     void save();
 };
 

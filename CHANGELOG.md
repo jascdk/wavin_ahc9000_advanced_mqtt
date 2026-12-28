@@ -4,9 +4,11 @@
 
 - **Problem sensor for each room**, with the cause in the attribute `reason`:
   - "No contact with the thermostat" for 15 minutes.
+  - "The target temperature is unusually high": 30 °C or more for 15 minutes, not counting boost and valve maintenance.
   - "The valve draws no current": the output has been on for 15 minutes, but the actuator draws less than 4 mA. It is then defective or disconnected.
   - "The room does not get warmer": the valve has been open for 24 hours, the room is at least 2.5 °C below the target and is no warmer than a day ago.
 - The limits were tested on a month of data from ten rooms without false alarms. The time starts again when the gateway restarts.
+- **Safer return from valve maintenance, boost and vacation**: the gateway now reads the setpoint for a minute after writing it back, and writes it again if the room is still at the temporary temperature. The room's own setpoint stays stored until then. With version 2.4 and older a room could be left at 40 °C if a single write was lost.
 
 ## [2.9.0]
 
