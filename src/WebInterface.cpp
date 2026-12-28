@@ -2,63 +2,18 @@
 #include "AppConfig.h"
 #include "html_data.h"
 #include <ArduinoJson.h>
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
-#include <HTTPUpdate.h>
+#include <Update.h>
+#include "UpdateManager.h"
 #include <TelnetStream.h>
 
 // --- Extern Globals ---
 extern WavinController wavin;
 extern PubSubClient mqtt;
 extern ConfigManager configManager;
+extern UpdateManager updater;
 extern void publish_discovery();
 extern float chip_temperature;
 extern float chip_temp_max;
-
-// Strip a leading 'v'/'V' (e.g. "v2.3.0" -> "2.3.0").
-String normalizeVersion(const String& version) {
-    String v = version;
-    v.trim();
-    if (v.length() > 0 && (v[0] == 'v' || v[0] == 'V')) {
-        v = v.substring(1);
-    }
-    return v;
-}
-
-// Numerically compares two dotted version strings (e.g. "2.10.0" vs "2.9.0").
-// Returns >0 if a > b, <0 if a < b, 0 if equal. Missing/non-numeric segments are
-// treated as 0, so "2.3" == "2.3.0".
-int compareVersions(const String& a, const String& b) {
-    String va = normalizeVersion(a);
-    String vb = normalizeVersion(b);
-
-    int ia = 0, ib = 0;
-    while (ia < (int)va.length() || ib < (int)vb.length()) {
-        long na = 0;
-        while (ia < (int)va.length() && isDigit(va[ia])) {
-            na = na * 10 + (va[ia] - '0');
-            ia++;
-        }
-        long nb = 0;
-        while (ib < (int)vb.length() && isDigit(vb[ib])) {
-            nb = nb * 10 + (vb[ib] - '0');
-            ib++;
-        }
-
-        if (na != nb) {
-            return (na > nb) ? 1 : -1;
-        }
-
-        // Skip the separator ('.') for the next segment.
-        if (ia < (int)va.length() && va[ia] == '.') ia++;
-        if (ib < (int)vb.length() && vb[ib] == '.') ib++;
-
-        // Guard against infinite loops on unexpected characters.
-        if (ia < (int)va.length() && !isDigit(va[ia]) && va[ia] != '.') break;
-        if (ib < (int)vb.length() && !isDigit(vb[ib]) && vb[ib] != '.') break;
-    }
-    return 0;
-}
 
 String getSystemInfoHTML() {
     String html = "<html><head><title>System Info</title>";
@@ -493,123 +448,35 @@ void WebInterface::handleUpdateUpload() {
 }
 
 void WebInterface::handleGitHubCheck() {
-    WiFiClientSecure client;
-    client.setInsecure(); // Allow self-signed/unknown certs (GitHub changes CAs sometimes)
-    HTTPClient https;
-    
-    // GitHub API requires a User-Agent header
-    https.setUserAgent("ESP32-Wavin-Gateway");
-    // The JSON is parsed straight from the stream, which must not be chunked (HTTP/1.1)
-    https.useHTTP10(true);
-    
-    String url = "https://api.github.com/repos/" GITHUB_REPO "/releases/latest";
-    
-    if (https.begin(client, url)) {
-        int httpCode = https.GET();
-        if (httpCode == HTTP_CODE_OK) {
-            // Use a filter to only parse what we need (saves significant memory)
-            StaticJsonDocument<200> filter;
-            filter["tag_name"] = true;
-            filter["assets"][0]["name"] = true;
-            filter["assets"][0]["browser_download_url"] = true;
-
-            // Increase buffer size and parse from stream with filter
-            DynamicJsonDocument doc(16384); 
-            DeserializationError error = deserializeJson(doc, https.getStream(), DeserializationOption::Filter(filter));
-            
-            if (error) {
-                String errStr = String(error.c_str());
-                TelnetStream.println("GitHub JSON Error: " + errStr);
-                server.send(500, "text/plain", "JSON Parse Error: " + errStr);
-                https.end();
-                return;
-            }
-            
-            String tag_name = doc["tag_name"].as<String>();
-            String clean_tag = normalizeVersion(tag_name);
-            int cmp = compareVersions(clean_tag, FIRMWARE_VERSION);
-
-            TelnetStream.printf("GitHub update check: current=%s latest=%s (tag=%s) cmp=%d\n",
-                                 FIRMWARE_VERSION, clean_tag.c_str(), tag_name.c_str(), cmp);
-
-            String html = "<html><head><title>Update Check</title><meta name='viewport' content='width=device-width, initial-scale=1'><style>body{font-family:sans-serif;padding:20px;background:#f0f2f5;} .card{background:white;padding:20px;border-radius:8px;box-shadow:0 2px 4px rgba(0,0,0,0.1);max-width:500px;margin:0 auto;} .btn{background:#005eb8;color:white;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;border:none;cursor:pointer;font-size:16px;} .btn:hover{background:#004494;}</style></head><body>";
-            html += "<div class='card'><h2>Firmware Update</h2>";
-            html += "<p><strong>Current Version:</strong> " + String(FIRMWARE_VERSION) + "</p>";
-            html += "<p><strong>Latest Version:</strong> " + clean_tag + "</p>";
-            
-            if (cmp > 0) {
-                html += "<p style='color:#28a745;'><strong>A new version is available!</strong></p>";
-                
-                String assetUrl = "";
-                String assetName = "";
-                JsonArray assets = doc["assets"];
-                
-                // Determine board identifier to find correct binary
-                #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(ESP32C3)
-                    const char* target_match = "c3";
-                    const char* other_match = "pico";
-                #else
-                    const char* target_match = "pico"; // Default/Rev1
-                    const char* other_match = "c3";
-                #endif
-
-                String fallbackUrl = "";
-                String fallbackName = "";
-
-                for (JsonObject asset : assets) {
-                    String name = asset["name"].as<String>();
-                    if (!name.endsWith(".bin")) continue;
-
-                    // Prioritize exact match for this board type.
-                    if (name.indexOf(target_match) >= 0) {
-                        assetUrl = asset["browser_download_url"].as<String>();
-                        assetName = name;
-                        break;
-                    }
-
-                    // Remember a generic candidate (not explicitly for the other board)
-                    // in case the release only ships a single, unlabeled binary.
-                    if (fallbackUrl == "" && name.indexOf(other_match) == -1) {
-                        fallbackUrl = asset["browser_download_url"].as<String>();
-                        fallbackName = name;
-                    }
-                }
-
-                if (assetUrl == "" && fallbackUrl != "") {
-                    assetUrl = fallbackUrl;
-                    assetName = fallbackName;
-                }
-
-                TelnetStream.printf("GitHub update: selected asset='%s' url='%s'\n",
-                                     assetName.c_str(), assetUrl.c_str());
-                
-                if (otaFailed && otaLastError != "") {
-                    html += "<p style='color:#dc3545;'>Previous update attempt failed: " + otaLastError + "</p>";
-                }
-
-                if (assetUrl != "") {
-                    html += "<p>Found compatible binary: " + assetName + "</p>";
-                    html += "<form method='POST' action='/github_update'>";
-                    html += "<input type='hidden' name='url' value='" + assetUrl + "'>";
-                    html += "<button type='submit' class='btn'>Install Update</button>";
-                    html += "</form>";
-                } else {
-                    html += "<p style='color:#dc3545;'>No compatible binary found for this board (" + String(target_match) + ").</p>";
-                }
-            } else {
-                html += "<p>Your firmware is up to date.</p>";
-            }
-            html += "<br><a href='/' style='color:#666;text-decoration:none;'>&laquo; Back to Dashboard</a></div></body></html>";
-            server.send(200, "text/html", html);
-        } else {
-            TelnetStream.printf("GitHub API Error: HTTP %d\n", httpCode);
-            server.send(500, "text/plain", "GitHub API Error: " + String(httpCode));
-        }
-        https.end();
-    } else {
-        TelnetStream.println("GitHub API: connection failed");
-        server.send(500, "text/plain", "Connection Failed");
+    if (!updater.check()) {
+        server.send(500, "text/plain", updater.status());
+        return;
     }
+
+    String html = "<html><head><title>Update Check</title><meta name='viewport' content='width=device-width, initial-scale=1'><style>body{font-family:sans-serif;padding:20px;background:#f0f2f5;} .card{background:white;padding:20px;border-radius:8px;box-shadow:0 2px 4px rgba(0,0,0,0.1);max-width:500px;margin:0 auto;} .btn{background:#005eb8;color:white;padding:10px 20px;text-decoration:none;border-radius:4px;display:inline-block;border:none;cursor:pointer;font-size:16px;} .btn:hover{background:#004494;}</style></head><body>";
+    html += "<div class='card'><h2>Firmware Update</h2>";
+    html += "<p><strong>Current Version:</strong> " + String(FIRMWARE_VERSION) + "</p>";
+    html += "<p><strong>Latest Version:</strong> " + updater.latestVersion() + "</p>";
+
+    if (updater.updateAvailable()) {
+        html += "<p style='color:#28a745;'><strong>A new version is available!</strong></p>";
+        if (updater.failed()) {
+            html += "<p style='color:#dc3545;'>Previous update attempt failed: " + updater.error() + "</p>";
+        }
+        if (updater.assetUrl() != "") {
+            html += "<p>Found compatible binary: " + updater.assetName() + "</p>";
+            html += "<form method='POST' action='/github_update'>";
+            html += "<input type='hidden' name='url' value='" + updater.assetUrl() + "'>";
+            html += "<button type='submit' class='btn'>Install Update</button>";
+            html += "</form>";
+        } else {
+            html += "<p style='color:#dc3545;'>No compatible binary found for this board.</p>";
+        }
+    } else {
+        html += "<p>Your firmware is up to date.</p>";
+    }
+    html += "<br><a href='/' style='color:#666;text-decoration:none;'>&laquo; Back to Dashboard</a></div></body></html>";
+    server.send(200, "text/html", html);
 }
 
 void WebInterface::handleGitHubUpdate() {
@@ -619,14 +486,10 @@ void WebInterface::handleGitHubUpdate() {
         return;
     }
     // Only firmware from this project's own releases may be installed this way
-    if (!url.startsWith("https://github.com/" GITHUB_REPO "/releases/download/")) {
+    if (!url.startsWith(RELEASE_FILE_URL)) {
         server.send(400, "text/plain", "Invalid firmware URL");
         return;
     }
-
-    otaInProgress = true;
-    otaFailed = false;
-    otaLastError = "";
 
     // The page polls /ota_status so a failed download is actually reported to
     // the user instead of leaving them staring at "Updating..." forever.
@@ -656,132 +519,17 @@ void WebInterface::handleGitHubUpdate() {
     server.send(200, "text/html", html);
     server.client().flush(); // Send response immediately
 
-    TelnetStream.printf("GitHub OTA: starting download from %s\n", url.c_str());
-
-    // --- Pre-validate the asset URL before attempting the real download ---
-    // httpUpdate.update() only ever reports a generic "Wrong HTTP Code" once
-    // it hits a non-200 response - it never surfaces the actual status code
-    // it received. Doing a lightweight GET here (through the same redirect
-    // chain GitHub's browser_download_url uses) lets us log and report the
-    // real HTTP code up front, so failures caused by a bad/expired asset URL
-    // (403/404, rate limiting, etc.) can be diagnosed instead of just seeing
-    // "Wrong HTTP Code".
-    int preCheckCode = -1;
-    {
-        WiFiClientSecure preClient;
-        preClient.setInsecure();
-        preClient.setHandshakeTimeout(15); // Seconds
-        preClient.setTimeout(15); // Seconds
-
-        HTTPClient preCheck;
-        preCheck.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-        preCheck.setConnectTimeout(15000);
-        preCheck.setTimeout(15000);
-        preCheck.setUserAgent("wavin_ahc9000_advanced_mqtt-OTA");
-
-        if (preCheck.begin(preClient, url)) {
-            preCheckCode = preCheck.GET(); // headers only; body is not read here
-            TelnetStream.printf("GitHub OTA: pre-check HTTP code=%d, content-length=%d, final url=%s\n",
-                                 preCheckCode, preCheck.getSize(), preCheck.getLocation().c_str());
-            preCheck.end();
-        } else {
-            TelnetStream.println("GitHub OTA: pre-check failed to connect to asset URL");
-        }
-    }
-
-    if (preCheckCode != HTTP_CODE_OK && preCheckCode != HTTP_CODE_NOT_MODIFIED) {
-        otaInProgress = false;
-        otaFailed = true;
-        otaLastError = "Asset URL pre-check failed with HTTP code " + String(preCheckCode) +
-                        " - aborting before attempting the firmware download.";
-        TelnetStream.printf("GitHub OTA: aborting update, pre-check HTTP code=%d\n", preCheckCode);
-        return;
-    }
-
-    WiFiClientSecure client;
-    // GitHub's browser_download_url redirects (302) to a signed
-    // objects.githubusercontent.com URL. Certificate validation for that
-    // redirect destination is unreliable on-device (different CA chain,
-    // clock drift affecting cert validity, etc.), so skip validation and
-    // rely on retries/CRC checks below instead of failing the whole update.
-    client.setInsecure();
-    client.setHandshakeTimeout(15); // Seconds
-    client.setTimeout(15); // Seconds
-
-    // GitHub asset URLs (browser_download_url) respond with an HTTP redirect
-    // (302) to a signed objects.githubusercontent.com URL. HTTPUpdate disables
-    // redirect handling by default, which silently failed the download here -
-    // force it to follow redirects so the actual firmware bytes are fetched.
-    httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    httpUpdate.rebootOnUpdate(true);
-
-    // Increase buffer size for faster download
-    #ifdef STATUS_LED_PIN
-    httpUpdate.setLedPin(STATUS_LED_PIN, LOW);
-    #endif
-
-    const int maxAttempts = 3;
-    t_httpUpdate_return ret = HTTP_UPDATE_FAILED;
-    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-        TelnetStream.printf("GitHub OTA: attempt %d/%d\n", attempt, maxAttempts);
-
-        // Re-arm certificate handling and connect timeout for every attempt -
-        // a previous failed attempt can leave the secure client in a state
-        // where the next connection silently fails otherwise.
-        client.setInsecure();
-        client.setHandshakeTimeout(15); // Seconds
-        client.setTimeout(15); // Seconds
-
-        ret = httpUpdate.update(client, url);
-
-        if (ret == HTTP_UPDATE_OK) {
-            break;
-        }
-
-        if (ret == HTTP_UPDATE_NO_UPDATES) {
-            // Server reported the content hasn't changed (HTTP 304); retrying
-            // won't help.
-            break;
-        }
-
-        TelnetStream.printf("GitHub OTA: attempt %d failed (error %d): %s\n",
-                             attempt, httpUpdate.getLastError(), httpUpdate.getLastErrorString().c_str());
-
-        if (attempt < maxAttempts) {
-            delay(2000); // brief backoff before retrying
-        }
-    }
-
-    switch (ret) {
-        case HTTP_UPDATE_FAILED:
-            otaFailed = true;
-            otaLastError = "Download/flash failed after " + String(maxAttempts) + " attempt(s): (" +
-                            String(httpUpdate.getLastError()) + ") " + httpUpdate.getLastErrorString() +
-                            ". Pre-check HTTP code was " + String(preCheckCode) + ".";
-            TelnetStream.printf("GitHub OTA Failed (error %d): %s (pre-check HTTP code=%d)\n",
-                                 httpUpdate.getLastError(), httpUpdate.getLastErrorString().c_str(), preCheckCode);
-            break;
-        case HTTP_UPDATE_NO_UPDATES:
-            otaFailed = true;
-            otaLastError = "Server reported no update available (HTTP 304).";
-            TelnetStream.println("GitHub OTA: server reported no update (HTTP 304).");
-            break;
-        case HTTP_UPDATE_OK:
-            TelnetStream.println("GitHub OTA: update succeeded, rebooting...");
-            break;
-    }
-
-    otaInProgress = false;
-    // On success, rebootOnUpdate(true) restarts the device before we get here.
+    updater.install(url); // Restarts the device if it succeeds
 }
 
 void WebInterface::handleOtaStatus() {
     String json = "{";
-    json += "\"inProgress\":" + String(otaInProgress ? "true" : "false") + ",";
-    json += "\"failed\":" + String(otaFailed ? "true" : "false") + ",";
+    json += "\"inProgress\":" + String(updater.inProgress() ? "true" : "false") + ",";
+    json += "\"failed\":" + String(updater.failed() ? "true" : "false") + ",";
     json += "\"error\":\"";
-    for (size_t i = 0; i < otaLastError.length(); i++) {
-        char c = otaLastError[i];
+    const String& error = updater.error();
+    for (size_t i = 0; i < error.length(); i++) {
+        char c = error[i];
         if (c == '"' || c == '\\') json += '\\';
         if (c == '\n' || c == '\r') { json += ' '; continue; }
         json += c;

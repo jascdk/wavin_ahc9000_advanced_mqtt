@@ -19,6 +19,7 @@
 #include "WebInterface.h"
 #include "ConfigManager.h"
 #include "OverrideManager.h"
+#include "UpdateManager.h"
 
 
 // Uncomment the line below to run a hardware loopback test on boot
@@ -36,6 +37,7 @@ Ticker ledTicker;
 Preferences preferences;
 ConfigManager configManager;
 OverrideManager overrides(wavin);
+UpdateManager updater;
 
 extern float g_wavinChannelCurrent[];
 extern float g_wavinTotalCurrent;
@@ -71,6 +73,7 @@ void reconnect_mqtt();
 void publish_discovery();
 void publish_status();
 void publish_telemetry();
+void publish_firmware();
 static unsigned long settle_start = 0; // All states are sent on every scan for STATE_SETTLE_TIME after this
 void check_maintenance();
 void start_maintenance();
@@ -182,6 +185,7 @@ void setup() {
   if (strlen(configManager.web_pass) > 0) ArduinoOTA.setPassword(configManager.web_pass);
   ArduinoOTA.begin();
 
+  updater.onChange = publish_firmware;
   webInterface.begin();
 
   // Configure Time
@@ -212,6 +216,7 @@ void loop() {
 
   if (configManager.enable_maintenance) check_maintenance();
   if (configManager.enable_boost) check_boost();
+  updater.service(mqtt.connected());
 
   // Publish Discovery only after first scan is complete and we know which channels are active
   if (mqtt.connected() && wavin.isInitialized() && !discovery_published) {
@@ -508,6 +513,8 @@ void reconnect_mqtt() {
     mqtt.subscribe((baseTopic + "set_hysteresis").c_str());
     mqtt.subscribe((baseTopic + "set_defaults").c_str());
     mqtt.subscribe((baseTopic + "clear_presets").c_str());
+    mqtt.subscribe((baseTopic + "check_update").c_str());
+    mqtt.subscribe((baseTopic + "install_update").c_str());
     
     if (configManager.enable_maintenance) {
         mqtt.subscribe((baseTopic + "set_maint_day").c_str());
@@ -551,6 +558,16 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
   
   String channelStr = strTopic.substring(secondSlash + 1, thirdSlash);
   String command = strTopic.substring(thirdSlash + 1);
+
+  // Firmware (done from the main loop, as it takes a while)
+  if (channelStr == "master" && command == "check_update") {
+      if (message == "PRESS") updater.requestCheck();
+      return;
+  }
+  if (channelStr == "master" && command == "install_update") {
+      if (message == "INSTALL") updater.requestInstall();
+      return;
+  }
 
   // Handle Master Entity
   if (channelStr == "master") {
@@ -767,12 +784,34 @@ static int steady(int& shown, int value, int step) {
   return shown;
 }
 
+// Firmware versions and the state of the update entity
+void publish_firmware() {
+  if (!mqtt.connected()) return;
+  String base = "wavin/" + WiFi.macAddress() + "/master";
+
+  StaticJsonDocument<512> doc;
+  doc["installed_version"] = FIRMWARE_VERSION;
+  if (updater.latestVersion() != "") doc["latest_version"] = updater.latestVersion();
+  if (updater.releaseUrl() != "") doc["release_url"] = updater.releaseUrl();
+  if (updater.percentage() >= 0) doc["update_percentage"] = updater.percentage();
+  else doc["update_percentage"] = nullptr;
+  doc["in_progress"] = updater.inProgress();
+  String jsonOutput;
+  serializeJson(doc, jsonOutput);
+  publish_state((base + "/firmware").c_str(), jsonOutput.c_str());
+  publish_state((base + "/update_status").c_str(), updater.status().substring(0, 250).c_str());
+
+  WavinDeviceInfo info = wavin.getDeviceInfo();
+  if (info.address != 0) publish_state((base + "/controller_firmware").c_str(), info.swVersion.c_str());
+}
+
 void publish_status() {
   if (!mqtt.connected()) return;
   // Send everything now and then, and while Home Assistant is setting up its entities
   bool settling = millis() - settle_start < STATE_SETTLE_TIME;
   publish_everything = settling || millis() - last_full_publish >= STATE_REFRESH_INTERVAL;
   if (publish_everything) last_full_publish = millis();
+  publish_firmware();
 
   String mac = WiFi.macAddress();
   WavinDeviceInfo info = wavin.getDeviceInfo();
@@ -1748,6 +1787,91 @@ void publish_discovery() {
       jsonOutput = "";
       serializeJson(doc, jsonOutput);
       mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_chip_temp/config").c_str(), jsonOutput.c_str(), true);
+
+      // 17. Firmware
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Firmware";
+      doc["default_entity_id"] = "update." + createObjectId("Firmware");
+      doc["uniq_id"] = device_id + "_update";
+      doc["avty_t"] = lwt_topic;
+      doc["pl_avail"] = "Online";
+      doc["pl_not_avail"] = "Offline";
+      doc["dev_cla"] = "firmware";
+      doc["title"] = "Wavin AHC 9000 Gateway";
+      doc["stat_t"] = base_topic + "/firmware";
+      doc["cmd_t"] = base_topic + "/install_update";
+      doc["pl_inst"] = "INSTALL";
+      doc["ent_cat"] = "config";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/update/" + device_id + "_update/config").c_str(), jsonOutput.c_str(), true);
+
+      // 18. Check for Updates
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Check for Updates";
+      doc["default_entity_id"] = "button." + createObjectId("Check for Updates");
+      doc["uniq_id"] = device_id + "_check_update";
+      doc["avty_t"] = lwt_topic;
+      doc["pl_avail"] = "Online";
+      doc["pl_not_avail"] = "Offline";
+      doc["ic"] = "mdi:cloud-search-outline";
+      doc["cmd_t"] = base_topic + "/check_update";
+      doc["ent_cat"] = "config";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/button/" + device_id + "_check_update/config").c_str(), jsonOutput.c_str(), true);
+
+      // 19. Firmware Version
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Firmware Version";
+      doc["default_entity_id"] = "sensor." + createObjectId("Firmware Version");
+      doc["uniq_id"] = device_id + "_firmware_version";
+      doc["ic"] = "mdi:chip";
+      doc["stat_t"] = base_topic + "/firmware";
+      doc["val_tpl"] = "{{ value_json.installed_version }}";
+      doc["ent_cat"] = "diagnostic";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_firmware_version/config").c_str(), jsonOutput.c_str(), true);
+
+      // 20. Controller Firmware
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Controller Firmware";
+      doc["default_entity_id"] = "sensor." + createObjectId("Controller Firmware");
+      doc["uniq_id"] = device_id + "_controller_firmware";
+      doc["ic"] = "mdi:chip";
+      doc["stat_t"] = base_topic + "/controller_firmware";
+      doc["ent_cat"] = "diagnostic";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_controller_firmware/config").c_str(), jsonOutput.c_str(), true);
+
+      // 21. Update Status
+      doc.clear();
+      device = doc.createNestedObject("dev");
+      device["ids"] = "wavin_" + cleanMac;
+
+      doc["name"] = "Update Status";
+      doc["default_entity_id"] = "sensor." + createObjectId("Update Status");
+      doc["uniq_id"] = device_id + "_update_status";
+      doc["ic"] = "mdi:cloud-check-outline";
+      doc["stat_t"] = base_topic + "/update_status";
+      doc["ent_cat"] = "diagnostic";
+      jsonOutput = "";
+      serializeJson(doc, jsonOutput);
+      mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/sensor/" + device_id + "_update_status/config").c_str(), jsonOutput.c_str(), true);
   } // End of master entity scope
 }
 

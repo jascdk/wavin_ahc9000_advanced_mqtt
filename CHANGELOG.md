@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.8.0]
+
+- **Firmware updates from Home Assistant**: a "Firmware" update entity shows the installed and the latest version and installs a new release with progress. A "Check for Updates" button asks GitHub right away; otherwise the gateway asks 2 minutes after start and then once a day. Nothing is installed unless you ask for it.
+- New diagnostic sensors: "Firmware Version" (the gateway), "Controller Firmware" (the AHC 9000 itself) and "Update Status" (result and time of the latest check).
+- The web interface and Home Assistant share the same update code.
+
 ## [2.7.1]
 
 - State messages are only sent when something has changed, instead of about nine per room on every scan. All values are still sent every 10 minutes, after a reconnect and when Home Assistant starts. Small changes in signal strength (under 5 dB) and current (under 3 mA per room) are ignored. This also saves many rows in the Home Assistant database. `esp_time` in the Master attributes is the time of the last message.
