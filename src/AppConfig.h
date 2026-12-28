@@ -2,7 +2,7 @@
 #define APPCONFIG_H
 
 #include <Arduino.h>
-#define FIRMWARE_VERSION "2.7.1"
+#define FIRMWARE_VERSION "2.8.0"
 
 // Board Specific Configuration
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(ESP32C3)
@@ -48,5 +48,12 @@
 #define CHIP_TEMP_CRIT_THRESHOLD 75.0   // Degrees C - Log a critical alert above this
 
 #define GITHUB_REPO "jascdk/wavin_ahc9000_advanced_mqtt"
+// Only firmware from this project's own releases may be installed
+#define RELEASE_FILE_URL "https://github.com/" GITHUB_REPO "/releases/download/"
+
+// Looking for new firmware
+#define UPDATE_FIRST_CHECK 120000UL        // 2 minutes after start
+#define UPDATE_CHECK_INTERVAL 86400000UL   // Then once a day
+#define UPDATE_RETRY_INTERVAL 3600000UL    // One hour after a failed check
 
 #endif
