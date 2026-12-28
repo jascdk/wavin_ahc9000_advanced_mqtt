@@ -2,7 +2,7 @@
 #define APPCONFIG_H
 
 #include <Arduino.h>
-#define FIRMWARE_VERSION "2.9.0"
+#define FIRMWARE_VERSION "2.10.0"
 
 // Board Specific Configuration
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(ESP32C3)
@@ -41,6 +41,14 @@
 #define EXT_SENSOR_TIMEOUT 1800000UL   // Back to the wall thermostat after 30 minutes without a value
 #define EXT_WRITE_INTERVAL 3600000UL   // At most one correction per hour, to spare the controller's memory
 #define EXT_MAX_CORRECTION 3.0f        // Degrees C
+
+// Room problems. The limits come from a month of data from a house with 11 rooms.
+#define PROBLEM_NO_CONTACT_TIME 900000UL   // 15 minutes without an answer
+#define PROBLEM_HIGH_TARGET 30.0f          // Degrees C. No normal room is set this high
+#define PROBLEM_HIGH_TARGET_TIME 900000UL  // For 15 minutes, not counting boost and valve maintenance
+#define PROBLEM_NO_CURRENT_TIME 900000UL   // 15 minutes with an open valve that draws no current
+#define PROBLEM_MIN_CURRENT 4.0f           // mA. An open valve normally draws 9 mA or more
+#define PROBLEM_MIN_MISSING 2.5f           // Degrees C below the target after a day with an open valve
 
 // Automatic restart
 #define WATCHDOG_TIMEOUT 120               // Seconds without a pass through the main loop. The longest normal pause is a slow connection to GitHub
