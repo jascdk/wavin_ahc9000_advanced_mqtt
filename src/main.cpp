@@ -21,6 +21,7 @@
 #include "ConfigManager.h"
 #include "OverrideManager.h"
 #include "UpdateManager.h"
+#include "RoomMonitor.h"
 
 
 // Uncomment the line below to run a hardware loopback test on boot
@@ -39,6 +40,7 @@ Preferences preferences;
 ConfigManager configManager;
 OverrideManager overrides(wavin);
 UpdateManager updater;
+RoomMonitor roomMonitor;
 
 extern float g_wavinChannelCurrent[];
 extern float g_wavinTotalCurrent;
@@ -77,6 +79,7 @@ void publish_telemetry();
 void publish_firmware();
 void publish_gateway();
 void check_wifi();
+void check_rooms();
 void restart_gateway();
 static bool restart_requested = false;
 static unsigned long settle_start = 0; // All states are sent on every scan for STATE_SETTLE_TIME after this
@@ -224,6 +227,7 @@ void loop() {
   // Handle Wavin Communication & Publish on Update
   if (wavin.loop()) { // This runs every 10 seconds
       overrides.service();
+      check_rooms();
       publish_status();
   }
 
@@ -767,7 +771,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
 
 // --- State messages are only sent when they have changed ---
 struct SentState { uint32_t topic; uint32_t payload; };
-static SentState sent_states[220];
+static SentState sent_states[240];
 static int sent_state_count = 0;
 static bool publish_everything = true;
 static unsigned long last_full_publish = 0;
@@ -875,6 +879,26 @@ void restart_gateway() {
   ESP.restart();
 }
 
+// Looks for rooms where the heating does not work
+void check_rooms() {
+  for (int i = 0; i < WAVIN_CHANNELS; i++) {
+    WavinChannel data = wavin.getChannelData(i);
+    if (!data.hasThermostat || !data.dataValid) continue;
+    RoomReading r;
+    r.answering = wavin.isAvailable(i);
+    r.valveOpen = data.outputActive;
+    r.currentMa = g_wavinChannelCurrent[i];
+    r.temp = data.externalActive ? data.externalTemp : data.currentTemp;
+    r.target = data.targetTemp;
+    r.override = overrides.covers(OVR_BOOST, i) || overrides.covers(OVR_MAINTENANCE, i);
+
+    RoomProblem before = roomMonitor.problem(i);
+    roomMonitor.update(i, r, millis());
+    RoomProblem now = roomMonitor.problem(i);
+    if (now != before) TelnetStream.printf("Room %d (%s): problem: %s\n", i + 1, configManager.room_names[i], RoomMonitor::describe(now));
+  }
+}
+
 void check_wifi() {
   static unsigned long lost_since = 0, last_retry = 0;
   static bool lost = false;
@@ -925,6 +949,9 @@ void publish_status() {
     publish_state((base + "/current_draw").c_str(), String(currentDraw).c_str());
     publish_state((base + "/valve").c_str(), data.outputActive ? "ON" : "OFF");
     publish_state((base + "/lock").c_str(), data.locked ? "ON" : "OFF");
+    RoomProblem problem = roomMonitor.problem(i);
+    publish_state((base + "/problem").c_str(),
+                  (String("{\"state\":\"") + (problem == ROOM_OK ? "OFF" : "ON") + "\",\"reason\":\"" + RoomMonitor::describe(problem) + "\"}").c_str());
     
     if (configManager.enable_floor_sensors && data.hasFloorTemp) {
         publish_state((base + "/floor_temp").c_str(), String(data.floorTemp, 1).c_str());
@@ -1291,6 +1318,26 @@ void publish_discovery() {
     jsonOutput = "";
     serializeJson(doc, jsonOutput);
     mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/binary_sensor/" + device_id + "_valve/config").c_str(), jsonOutput.c_str(), true);
+
+    // 3b. Problem Binary Sensor. Also available when the thermostat is not, as that is one of the problems
+    doc.clear();
+    add_room_device(doc, i, device_id, main_device_id);
+
+    doc["name"] = "Problem";
+    doc["default_entity_id"] = "binary_sensor." + createObjectId(String(configManager.room_names[i]) + " Problem");
+    doc["uniq_id"] = device_id + "_problem";
+    doc["avty_t"] = lwt_topic;
+    doc["pl_avail"] = "Online";
+    doc["pl_not_avail"] = "Offline";
+    doc["dev_cla"] = "problem";
+    doc["stat_t"] = base_topic + "/problem";
+    doc["val_tpl"] = "{{ value_json.state }}";
+    doc["json_attr_t"] = base_topic + "/problem";
+    doc["json_attr_tpl"] = "{{ {'reason': value_json.reason} | tojson }}";
+    doc["ent_cat"] = "diagnostic";
+    jsonOutput = "";
+    serializeJson(doc, jsonOutput);
+    mqtt.publish((String(configManager.mqtt_discovery_prefix) + "/binary_sensor/" + device_id + "_problem/config").c_str(), jsonOutput.c_str(), true);
 
     // 4. Lock Switch
     doc.clear();
