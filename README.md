@@ -91,6 +91,7 @@ Go to **Settings > Devices & Services > MQTT**. You will see a new device: **Wav
 Inside, you will find:
 *   **Climate Entities**: One for each active room.
 *   **Sensors**: Battery levels, Valve status (Open/Closed), and Total System Current.
+*   **Gateway**: Restart button, last restart and its reason, and WiFi signal. The gateway restarts by itself if it stops or loses WiFi for a long time.
 *   **Firmware**: Versions of the gateway and the AHC 9000, a "Check for Updates" button and an update entity that installs new releases from GitHub. The gateway looks for a new release once a day, but only installs it when you press Install.
 *   **Master Control**: A dedicated "Master Climate" entity and configuration controls for global settings.
 
